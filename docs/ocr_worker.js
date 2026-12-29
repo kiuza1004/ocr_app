@@ -26,7 +26,7 @@ async function ensureOcrEngine() {
       return r.text();
     });
 
-    // Create ONNX sessions sequentially so ORT WASM backend initializes once cleanly
+    // Initialize ONNX sessions sequentially so ORT WASM runtime boots cleanly once
     const detSession = await ort.InferenceSession.create("./models/v5_mobile_det.onnx", sessionOpts);
     const recSession = await ort.InferenceSession.create("./models/korean_v5_rec.onnx", sessionOpts);
 
@@ -75,12 +75,12 @@ function runPreprocessPipeline(rgbaBuffer, width, height, { corners, rotateDeg, 
 
 async function detectTextBoxes(engine, paddedRgba, paddedW, paddedH) {
   const { detSession } = engine;
-  const limitSide = 800;
+  const limitSide = 640;
   let ratio = 1.0;
   if (Math.min(paddedH, paddedW) < limitSide) {
     ratio = limitSide / Math.min(paddedH, paddedW);
   }
-  const maxSide = 1600;
+  const maxSide = 960;
   if (Math.max(paddedH, paddedW) * ratio > maxSide) {
     ratio = maxSide / Math.max(paddedH, paddedW);
   }
@@ -93,7 +93,6 @@ async function detectTextBoxes(engine, paddedRgba, paddedW, paddedH) {
   const detFloat = new Float32Array(3 * plane);
   const scale = 1.0 / 255.0;
 
-  // Pack in BGR channel order matching RapidOCR / OpenCV convention
   for (let i = 0; i < plane; i++) {
     const idx = i * 4;
     detFloat[i] = (detRgba[idx + 2] * scale - 0.5) / 0.5;
@@ -102,18 +101,25 @@ async function detectTextBoxes(engine, paddedRgba, paddedW, paddedH) {
   }
 
   const inputName = detSession.inputNames[0];
+  const outputName = detSession.outputNames[0];
   const tensor = new ort.Tensor("float32", detFloat, [1, 3, resizeH, resizeW]);
-  const outputs = await detSession.run({ [inputName]: tensor });
-  const probMap = outputs[detSession.outputNames[0]].data;
+  let outputs = null;
 
-  return ImgOps.dbBoxesFromProbMap(probMap, resizeW, resizeH, paddedW, paddedH, 0.3, 0.45, 1.75);
+  try {
+    outputs = await detSession.run({ [inputName]: tensor });
+    const probMap = outputs[outputName].data;
+    return ImgOps.dbBoxesFromProbMap(probMap, resizeW, resizeH, paddedW, paddedH, 0.3, 0.45, 1.75);
+  } finally {
+    tensor.dispose();
+    if (outputs && outputs[outputName]) {
+      outputs[outputName].dispose();
+    }
+  }
 }
 
 async function recognizeCrops(engine, crops) {
   const { recSession, charList } = engine;
   const recH = 48;
-  const baseW = 320;
-  const batchSize = 6;
   const inputName = recSession.inputNames[0];
   const outputName = recSession.outputNames[0];
 
@@ -124,17 +130,32 @@ async function recognizeCrops(engine, crops) {
   }));
   indexed.sort((a, b) => a.whRatio - b.whRatio);
 
-  const results = new Array(crops.length);
-
-  for (let start = 0; start < indexed.length; start += batchSize) {
-    const end = Math.min(indexed.length, start + batchSize);
-    const slice = indexed.slice(start, end);
-
-    let maxWhRatio = baseW / recH;
-    for (const item of slice) {
-      maxWhRatio = Math.max(maxWhRatio, item.whRatio);
+  // Bucket crops with similar aspect ratios (<=1.4x spread, max 4 per batch) to avoid padding waste
+  const batches = [];
+  let current = [];
+  for (const item of indexed) {
+    if (
+      current.length === 0 ||
+      (current.length < 4 && item.whRatio / Math.max(current[0].whRatio, 0.5) <= 1.45)
+    ) {
+      current.push(item);
+    } else {
+      batches.push(current);
+      current = [item];
     }
-    const imgW = Math.max(baseW, Math.round(recH * maxWhRatio));
+  }
+  if (current.length) batches.push(current);
+
+  const results = new Array(crops.length);
+  let doneCount = 0;
+
+  for (const slice of batches) {
+    let maxWhRatio = 0;
+    for (const item of slice) {
+      if (item.whRatio > maxWhRatio) maxWhRatio = item.whRatio;
+    }
+    const rawW = Math.ceil(recH * maxWhRatio);
+    const imgW = Math.max(64, Math.ceil(rawW / 16) * 16);
     const plane = recH * imgW;
     const batchFloat = new Float32Array(slice.length * 3 * plane);
 
@@ -161,45 +182,54 @@ async function recognizeCrops(engine, crops) {
     }
 
     const tensor = new ort.Tensor("float32", batchFloat, [slice.length, 3, recH, imgW]);
-    const outMap = await recSession.run({ [inputName]: tensor });
-    const out = outMap[outputName];
-    const [bCount, seqLen, numClasses] = out.dims;
-    const logits = out.data;
+    let outMap = null;
+    try {
+      outMap = await recSession.run({ [inputName]: tensor });
+      const out = outMap[outputName];
+      const [bCount, seqLen, numClasses] = out.dims;
+      const logits = out.data;
 
-    for (let b = 0; b < bCount; b++) {
-      let prevIdx = -1;
-      let text = "";
-      let confSum = 0;
-      let confCount = 0;
-      const bBase = b * seqLen * numClasses;
+      for (let b = 0; b < bCount; b++) {
+        let prevIdx = -1;
+        let text = "";
+        let confSum = 0;
+        let confCount = 0;
+        const bBase = b * seqLen * numClasses;
 
-      for (let t = 0; t < seqLen; t++) {
-        const tBase = bBase + t * numClasses;
-        let maxIdx = 0;
-        let maxVal = logits[tBase];
-        for (let k = 1; k < numClasses; k++) {
-          const v = logits[tBase + k];
-          if (v > maxVal) {
-            maxVal = v;
-            maxIdx = k;
+        for (let t = 0; t < seqLen; t++) {
+          const tBase = bBase + t * numClasses;
+          let maxIdx = 0;
+          let maxVal = logits[tBase];
+          for (let k = 1; k < numClasses; k++) {
+            const v = logits[tBase + k];
+            if (v > maxVal) {
+              maxVal = v;
+              maxIdx = k;
+            }
+          }
+          const isDuplicate = t > 0 && maxIdx === prevIdx;
+          prevIdx = maxIdx;
+          if (!isDuplicate && maxIdx !== 0) {
+            text += charList[maxIdx] || "";
+            confSum += maxVal;
+            confCount++;
           }
         }
-        const isDuplicate = t > 0 && maxIdx === prevIdx;
-        prevIdx = maxIdx;
-        if (!isDuplicate && maxIdx !== 0) {
-          text += charList[maxIdx] || "";
-          confSum += maxVal;
-          confCount++;
-        }
-      }
 
-      const conf = confCount > 0 ? confSum / confCount : 0;
-      results[slice[b].idx] = { text: text.trim(), confidence: conf };
+        const conf = confCount > 0 ? confSum / confCount : 0;
+        results[slice[b].idx] = { text: text.trim(), confidence: conf };
+      }
+    } finally {
+      tensor.dispose();
+      if (outMap && outMap[outputName]) {
+        outMap[outputName].dispose();
+      }
     }
 
+    doneCount += slice.length;
     postMessage({
       type: "status",
-      message: `한국어 텍스트 인식 중 (${Math.min(end, indexed.length)}/${indexed.length})...`,
+      message: `한국어 텍스트 인식 중 (${doneCount}/${indexed.length})...`,
     });
   }
 
@@ -274,15 +304,39 @@ async function runFullOcr(engine, rgba, origW, origH) {
     };
   }
 
-  const crops = detBoxes.map((box) => ImgOps.cropRotatedBox(padded.data, padded.width, padded.height, box));
-  const recResults = await recognizeCrops(engine, crops);
+  const validBoxes = [];
+  const crops = [];
+  for (const box of detBoxes) {
+    const cropped = ImgOps.cropRotatedBox(padded.data, padded.width, padded.height, box);
+    if (cropped) {
+      validBoxes.push(box);
+      crops.push(cropped);
+    }
+  }
 
+  if (!crops.length) {
+    return {
+      text: "",
+      lines: [],
+      blocks: [],
+      stats: {
+        block_count: 0,
+        line_count: 0,
+        avg_confidence: 0,
+        elapsed_ms: Math.round(performance.now() - t0),
+        image_width: origW,
+        image_height: origH,
+      },
+    };
+  }
+
+  const recResults = await recognizeCrops(engine, crops);
   const blocks = [];
-  for (let i = 0; i < detBoxes.length; i++) {
+  for (let i = 0; i < validBoxes.length; i++) {
     const rec = recResults[i];
     if (!rec || !rec.text || rec.confidence < 0.45) continue;
 
-    const adjBox = detBoxes[i].map(([px, py]) => [
+    const adjBox = validBoxes[i].map(([px, py]) => [
       Math.min(origW, Math.max(0, Math.round(px - OCR_BORDER_PADDING))),
       Math.min(origH, Math.max(0, Math.round(py - OCR_BORDER_PADDING))),
     ]);

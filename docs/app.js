@@ -4,6 +4,8 @@
   const state = {
     inputMode: "camera",
     stream: null,
+    cameraToken: 0,
+    docToken: 0,
     focusTimer: null,
     sourceImageData: null, // { buffer, width, height }
     sourceImageEl: null,
@@ -20,6 +22,7 @@
     rotateDeg: 0,
     lastOcrResult: null,
     busy: false,
+    capturing: false,
     worker: null,
     nextReqId: 1,
     pendingRequests: new Map(),
@@ -89,7 +92,19 @@
     els.btnRunOcr.textContent = isBusy ? label || "처리 중..." : "OCR 텍스트 인식 실행";
   }
 
-  // -------------------- OCR Web Worker Bridge --------------------
+  // -------------------- OCR Web Worker Bridge with Recovery --------------------
+  function resetWorker(reason = "워커가 재시작되었습니다.") {
+    if (state.worker) {
+      state.worker.terminate();
+      state.worker = null;
+    }
+    for (const [, pending] of state.pendingRequests) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+    state.pendingRequests.clear();
+  }
+
   function initWorker() {
     if (state.worker) return;
     const worker = new Worker("./ocr_worker.js");
@@ -103,30 +118,38 @@
       }
       const pending = state.pendingRequests.get(msg.id);
       if (!pending) return;
+      clearTimeout(pending.timer);
       state.pendingRequests.delete(msg.id);
       if (msg.ok) pending.resolve(msg.result);
       else pending.reject(new Error(msg.error || "워커 처리 오류"));
     };
     worker.onerror = (err) => {
-      els.healthBadge.textContent = "OCR 엔진 초기화 오류";
+      const message = err.message || "스크립트 로드 또는 메모리 오류";
+      resetWorker(message);
+      els.healthBadge.textContent = "OCR 엔진 복구 중...";
       els.healthBadge.className = "status-pill error";
-      showToast(`워커 오류: ${err.message || "스크립트 로드 실패"}`);
+      showToast(`워커 오류: ${message}`);
     };
     state.worker = worker;
   }
 
-  function callWorker(action, payload, transfer = []) {
+  function callWorker(action, payload, transfer = [], timeoutMs = 60000) {
     initWorker();
     const id = state.nextReqId++;
     return new Promise((resolve, reject) => {
-      state.pendingRequests.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (state.pendingRequests.has(id)) {
+          resetWorker("처리 시간 초과로 OCR 워커를 초기화했습니다. 다시 시도해 주세요.");
+        }
+      }, timeoutMs);
+      state.pendingRequests.set(id, { resolve, reject, timer });
       state.worker.postMessage({ id, action, payload }, transfer);
     });
   }
 
   async function warmupEngine() {
     try {
-      await callWorker("init", {});
+      await callWorker("init", {}, [], 90000);
       els.healthBadge.textContent = "브라우저 로컬 PP-OCRv5 한국어 준비 완료";
       els.healthBadge.className = "status-pill ready";
     } catch (err) {
@@ -172,7 +195,7 @@
     }
 
     try {
-      const maxDim = 2400;
+      const maxDim = 1600;
       const scale = Math.min(1, maxDim / Math.max(w, h, 1));
       const tw = Math.max(1, Math.round(w * scale));
       const th = Math.max(1, Math.round(h * scale));
@@ -196,6 +219,7 @@
 
   // -------------------- Camera Handling --------------------
   function stopCamera() {
+    state.cameraToken++;
     if (state.focusTimer) {
       clearInterval(state.focusTimer);
       state.focusTimer = null;
@@ -204,8 +228,10 @@
       state.stream.getTracks().forEach((t) => t.stop());
       state.stream = null;
     }
+    els.videoPreview.onloadedmetadata = null;
     els.videoPreview.srcObject = null;
     els.btnCapture.disabled = true;
+    els.btnCapture.textContent = "촬영 (Space)";
   }
 
   async function populateCameraList(activeDeviceId = "") {
@@ -293,8 +319,31 @@
     }, 280);
   }
 
+  async function requestCameraStreamWithFallback(deviceId) {
+    const hd = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
+    if (deviceId) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: { ...hd, deviceId: { exact: deviceId } },
+          audio: false,
+        });
+      } catch (_) {
+        // Fallback when camera hardware rejects exact deviceId immediately after stop()
+      }
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: { ...hd, facingMode: { ideal: "environment" } },
+        audio: false,
+      });
+    } catch (_) {
+      return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+  }
+
   async function startCamera(deviceId = "") {
     stopCamera();
+    const myToken = ++state.cameraToken;
     els.cameraPlaceholder.classList.add("hidden");
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -303,22 +352,17 @@
       return;
     }
 
-    const videoConstraints = {
-      width: { ideal: 1920 },
-      height: { ideal: 1080 },
-      frameRate: { ideal: 30 },
-    };
-    if (deviceId) {
-      videoConstraints.deviceId = { exact: deviceId };
-    } else {
-      videoConstraints.facingMode = { ideal: "environment" };
-    }
+    // Brief yield allows Windows USB camera drivers to release the previous stream cleanly
+    await new Promise((r) => setTimeout(r, 120));
+    if (myToken !== state.cameraToken) return;
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: videoConstraints,
-        audio: false,
-      });
+      const stream = await requestCameraStreamWithFallback(deviceId);
+      if (myToken !== state.cameraToken) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
       state.stream = stream;
       els.videoPreview.srcObject = stream;
 
@@ -333,58 +377,94 @@
         }
       }
 
-      els.videoPreview.onloadedmetadata = () => {
+      const activateReadyCamera = () => {
+        if (myToken !== state.cameraToken || !els.videoPreview.videoWidth) return;
         els.camResBadge.textContent = `${els.videoPreview.videoWidth} × ${els.videoPreview.videoHeight}`;
         els.btnCapture.disabled = false;
+        els.btnCapture.textContent = "촬영 (Space)";
         startFocusMonitor();
       };
+
+      els.videoPreview.onloadedmetadata = activateReadyCamera;
+      await els.videoPreview.play().catch(() => {});
+      if (els.videoPreview.readyState >= 1) {
+        activateReadyCamera();
+      }
     } catch (err) {
+      if (myToken !== state.cameraToken) return;
       els.cameraPlaceholder.classList.remove("hidden");
       els.cameraErrorText.textContent = `카메라를 열 수 없습니다 (${err.name || err.message}). 권한을 확인하거나 이미지 업로드를 이용하세요.`;
     }
   }
 
   async function captureSharpestBurstFrame() {
+    if (state.capturing || state.busy) return;
     const video = els.videoPreview;
     if (!video.videoWidth || !video.videoHeight) return;
 
+    state.capturing = true;
     els.btnCapture.disabled = true;
     els.btnCapture.textContent = "최적 프레임 포착 중...";
 
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-    const mirrored = els.chkMirror.checked;
+    try {
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+      const vw = Math.max(1, Math.round(video.videoWidth * scale));
+      const vh = Math.max(1, Math.round(video.videoHeight * scale));
+      const mirrored = els.chkMirror.checked;
 
-    const frames = [];
-    for (let i = 0; i < 4; i++) {
-      const canvas = document.createElement("canvas");
-      canvas.width = vw;
-      canvas.height = vh;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (mirrored) {
-        ctx.translate(vw, 0);
-        ctx.scale(-1, 1);
+      const workCanvas = document.createElement("canvas");
+      workCanvas.width = vw;
+      workCanvas.height = vh;
+      const workCtx = workCanvas.getContext("2d", { willReadFrequently: true });
+
+      const bestCanvas = document.createElement("canvas");
+      bestCanvas.width = vw;
+      bestCanvas.height = vh;
+      const bestCtx = bestCanvas.getContext("2d", { willReadFrequently: true });
+
+      let bestScore = -1;
+      for (let i = 0; i < 3; i++) {
+        if (!state.stream || !video.videoWidth) break;
+        workCtx.save();
+        if (mirrored) {
+          workCtx.translate(vw, 0);
+          workCtx.scale(-1, 1);
+        }
+        workCtx.drawImage(video, 0, 0, vw, vh);
+        workCtx.restore();
+
+        const score = computeCanvasSharpness(workCtx, vw, vh);
+        if (score >= bestScore) {
+          bestScore = score;
+          bestCtx.drawImage(workCanvas, 0, 0);
+        }
+        if (i < 2) await new Promise((r) => setTimeout(r, 70));
       }
-      ctx.drawImage(video, 0, 0, vw, vh);
-      const score = computeCanvasSharpness(ctx, vw, vh);
-      frames.push({ canvas, ctx, score });
-      if (i < 3) await new Promise((r) => setTimeout(r, 85));
+
+      if (bestScore < 0) {
+        showToast("카메라 프레임 캡처에 실패했습니다. 다시 시도해 주세요.");
+        return;
+      }
+
+      const imgData = bestCtx.getImageData(0, 0, vw, vh);
+      const dataUrl = bestCanvas.toDataURL("image/jpeg", 0.92);
+
+      await loadDecodedImage({
+        buffer: imgData.data.buffer,
+        width: vw,
+        height: vh,
+        dataUrl,
+      });
+    } catch (err) {
+      showToast(`촬영 오류: ${err.message}`);
+    } finally {
+      state.capturing = false;
+      els.btnCapture.textContent = "촬영 (Space)";
+      if (state.stream && els.videoPreview.videoWidth && !state.sourceImageData) {
+        els.btnCapture.disabled = false;
+      }
     }
-
-    frames.sort((a, b) => b.score - a.score);
-    const best = frames[0];
-    const imgData = best.ctx.getImageData(0, 0, vw, vh);
-    const dataUrl = best.canvas.toDataURL("image/jpeg", 0.94);
-
-    els.btnCapture.disabled = false;
-    els.btnCapture.textContent = "선명한 프레임 촬영";
-
-    await loadDecodedImage({
-      buffer: imgData.data.buffer,
-      width: vw,
-      height: vh,
-      dataUrl,
-    });
   }
 
   // -------------------- Corner Editor & Image Loading --------------------
@@ -400,6 +480,7 @@
   }
 
   async function loadDecodedImage(decoded) {
+    const myDocToken = ++state.docToken;
     stopCamera();
     state.sourceImageData = {
       buffer: decoded.buffer,
@@ -430,9 +511,11 @@
         },
         [transferBuf]
       );
+      if (myDocToken !== state.docToken) return;
 
       state.corners = data.corners;
       await renderCornerEditorImage(state.sourcePreviewUrl);
+      if (myDocToken !== state.docToken) return;
 
       updateStatsChips({
         원본크기: `${data.width}×${data.height}`,
@@ -440,11 +523,15 @@
         문서탐지: data.detected ? "자동 감지됨" : "전체 영역",
       });
 
-      await refreshPreview();
+      await refreshPreview(myDocToken);
     } catch (err) {
-      showToast(`오류: ${err.message}`);
+      if (myDocToken === state.docToken) {
+        showToast(`오류: ${err.message}`);
+      }
     } finally {
-      setBusy(false);
+      if (myDocToken === state.docToken) {
+        setBusy(false);
+      }
     }
   }
 
@@ -467,7 +554,7 @@
     if (!img) return;
 
     const maxW = 760;
-    const maxH = 440;
+    const maxH = 370;
     const scale = Math.min(maxW / img.width, maxH / img.height, 1);
     const cw = Math.max(120, Math.round(img.width * scale));
     const ch = Math.max(120, Math.round(img.height * scale));
@@ -576,12 +663,13 @@
     };
   }
 
-  async function refreshPreview() {
+  async function refreshPreview(expectedToken = state.docToken) {
     if (!state.sourceImageData) return;
     setBusy(true, "문서 보정 중...");
     try {
       const { payload, transfer } = buildWorkerPayload();
       const data = await callWorker("preview", payload, transfer);
+      if (expectedToken !== state.docToken) return;
       const previewUrl = rgbaBufferToJpegUrl(data.buffer, data.width, data.height);
 
       state.processedPreviewUrl = previewUrl;
@@ -596,20 +684,26 @@
         기울기보정: `${data.deskew_angle}°`,
       });
     } catch (err) {
-      showToast(`미리보기 오류: ${err.message}`);
+      if (expectedToken === state.docToken) {
+        showToast(`미리보기 오류: ${err.message}`);
+      }
     } finally {
-      setBusy(false);
+      if (expectedToken === state.docToken) {
+        setBusy(false);
+      }
     }
   }
 
   async function runOcr() {
-    if (!state.sourceImageData) return;
+    if (!state.sourceImageData || state.busy) return;
+    const expectedToken = state.docToken;
     setBusy(true, "OCR 모델 준비 및 인식 중...");
     els.blockInspector.classList.add("hidden");
 
     try {
       const { payload, transfer } = buildWorkerPayload();
-      const data = await callWorker("ocr", payload, transfer);
+      const data = await callWorker("ocr", payload, transfer, 90000);
+      if (expectedToken !== state.docToken) return;
       const processedUrl = rgbaBufferToJpegUrl(data.buffer, data.width, data.height);
 
       state.lastOcrResult = data;
@@ -638,9 +732,13 @@
         showToast("OCR 인식이 완료되었습니다.");
       }
     } catch (err) {
-      showToast(`OCR 오류: ${err.message}`);
+      if (expectedToken === state.docToken) {
+        showToast(`OCR 오류: ${err.message}`);
+      }
     } finally {
-      setBusy(false);
+      if (expectedToken === state.docToken) {
+        setBusy(false);
+      }
     }
   }
 
@@ -714,12 +812,15 @@
 
   // -------------------- Navigation & Events --------------------
   function resetToInputMode(mode) {
+    state.docToken++;
     state.inputMode = mode;
+    state.capturing = false;
     state.sourceImageData = null;
     state.sourceImageEl = null;
     state.lastOcrResult = null;
     state.processedPreviewUrl = null;
     state.sourcePreviewUrl = null;
+    setBusy(false);
 
     els.editorView.classList.add("hidden");
     els.btnRetake.classList.add("hidden");
@@ -761,6 +862,21 @@
   });
   els.btnRetryCamera.addEventListener("click", () => startCamera(els.cameraSelect.value));
   els.btnCapture.addEventListener("click", captureSharpestBurstFrame);
+
+  // Spacebar shutter shortcut when camera live preview is active
+  window.addEventListener("keydown", (e) => {
+    if (
+      e.code === "Space" &&
+      state.inputMode === "camera" &&
+      !state.sourceImageData &&
+      !els.btnCapture.disabled &&
+      document.activeElement &&
+      !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(document.activeElement.tagName)
+    ) {
+      e.preventDefault();
+      captureSharpestBurstFrame();
+    }
+  });
 
   els.btnBrowseFile.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -842,9 +958,9 @@
     state.rotateDeg = (state.rotateDeg + 90) % 360;
     refreshPreview();
   });
-  els.enhanceMode.addEventListener("change", refreshPreview);
-  els.chkDeskew.addEventListener("change", refreshPreview);
-  els.btnPreview.addEventListener("click", refreshPreview);
+  els.enhanceMode.addEventListener("change", () => refreshPreview());
+  els.chkDeskew.addEventListener("change", () => refreshPreview());
+  els.btnPreview.addEventListener("click", () => refreshPreview());
   els.btnRunOcr.addEventListener("click", runOcr);
 
   els.chkShowBoxes.addEventListener("change", () => renderOverlayBoxes(state.lastOcrResult));

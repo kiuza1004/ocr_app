@@ -2,8 +2,8 @@
 (function (root) {
   "use strict";
 
-  const MAX_WORKING_SIDE = 2400;
-  const MIN_ENHANCED_SHORT_SIDE = 1100;
+  const MAX_WORKING_SIDE = 1600;
+  const MIN_ENHANCED_SHORT_SIDE = 900;
 
   function toGrayscale(rgba, w, h) {
     const gray = new Uint8Array(w * h);
@@ -21,15 +21,15 @@
 
     for (let y = 0; y < th; y++) {
       const sy = Math.min(h - 1, Math.max(0, (y + 0.5) * yRatio - 0.5));
-      const y0 = Math.floor(sy);
-      const y1 = Math.min(h - 1, y0 + 1);
+      const y0 = sy | 0;
+      const y1 = y0 + 1 < h ? y0 + 1 : y0;
       const wy = sy - y0;
       const wy0 = 1 - wy;
 
       for (let x = 0; x < tw; x++) {
         const sx = Math.min(w - 1, Math.max(0, (x + 0.5) * xRatio - 0.5));
-        const x0 = Math.floor(sx);
-        const x1 = Math.min(w - 1, x0 + 1);
+        const x0 = sx | 0;
+        const x1 = x0 + 1 < w ? x0 + 1 : x0;
         const wx = sx - x0;
         const wx0 = 1 - wx;
 
@@ -60,20 +60,22 @@
     const yRatio = h / th;
     for (let y = 0; y < th; y++) {
       const sy = Math.min(h - 1, Math.max(0, (y + 0.5) * yRatio - 0.5));
-      const y0 = Math.floor(sy);
-      const y1 = Math.min(h - 1, y0 + 1);
+      const y0 = sy | 0;
+      const y1 = y0 + 1 < h ? y0 + 1 : y0;
       const wy = sy - y0;
+      const wy0 = 1 - wy;
       for (let x = 0; x < tw; x++) {
         const sx = Math.min(w - 1, Math.max(0, (x + 0.5) * xRatio - 0.5));
-        const x0 = Math.floor(sx);
-        const x1 = Math.min(w - 1, x0 + 1);
+        const x0 = sx | 0;
+        const x1 = x0 + 1 < w ? x0 + 1 : x0;
         const wx = sx - x0;
-        const v =
-          gray[y0 * w + x0] * (1 - wx) * (1 - wy) +
-          gray[y0 * w + x1] * wx * (1 - wy) +
-          gray[y1 * w + x0] * (1 - wx) * wy +
-          gray[y1 * w + x1] * wx * wy;
-        out[y * tw + x] = v | 0;
+        const wx0 = 1 - wx;
+        out[y * tw + x] =
+          (gray[y0 * w + x0] * wx0 * wy0 +
+            gray[y0 * w + x1] * wx * wy0 +
+            gray[y1 * w + x0] * wx0 * wy +
+            gray[y1 * w + x1] * wx * wy) |
+          0;
       }
     }
     return out;
@@ -88,39 +90,32 @@
       const row = y * w;
       let sum = 0;
       for (let dx = -radius; dx <= radius; dx++) {
-        const sx = Math.min(w - 1, Math.max(0, dx));
-        sum += gray[row + sx];
+        sum += gray[row + Math.min(w - 1, Math.max(0, dx))];
       }
       for (let x = 0; x < w; x++) {
         tmp[row + x] = sum / kSize;
-        const xAdd = Math.min(w - 1, x + radius + 1);
-        const xSub = Math.max(0, x - radius);
-        sum += gray[row + xAdd] - gray[row + xSub];
+        sum += gray[row + Math.min(w - 1, x + radius + 1)] - gray[row + Math.max(0, x - radius)];
       }
     }
 
     for (let x = 0; x < w; x++) {
       let sum = 0;
       for (let dy = -radius; dy <= radius; dy++) {
-        const sy = Math.min(h - 1, Math.max(0, dy));
-        sum += tmp[sy * w + x];
+        sum += tmp[Math.min(h - 1, Math.max(0, dy)) * w + x];
       }
       for (let y = 0; y < h; y++) {
         out[y * w + x] = Math.min(255, Math.max(0, Math.round(sum / kSize)));
-        const yAdd = Math.min(h - 1, y + radius + 1);
-        const ySub = Math.max(0, y - radius);
-        sum += tmp[yAdd * w + x] - tmp[ySub * w + x];
+        sum += tmp[Math.min(h - 1, y + radius + 1) * w + x] - tmp[Math.max(0, y - radius) * w + x];
       }
     }
     return out;
   }
 
   function morphCloseGray(gray, w, h, radius) {
+    const tmp = new Uint8Array(w * h);
     const dilated = new Uint8Array(w * h);
     const eroded = new Uint8Array(w * h);
 
-    // Separable max filter (dilation)
-    const tmp = new Uint8Array(w * h);
     for (let y = 0; y < h; y++) {
       const row = y * w;
       for (let x = 0; x < w; x++) {
@@ -144,8 +139,6 @@
         dilated[y * w + x] = m;
       }
     }
-
-    // Separable min filter (erosion)
     for (let y = 0; y < h; y++) {
       const row = y * w;
       for (let x = 0; x < w; x++) {
@@ -173,7 +166,7 @@
   }
 
   function computeSharpnessScore(rgba, w, h) {
-    const scale = Math.min(1, 1000 / Math.max(w, h, 1));
+    const scale = Math.min(1, 800 / Math.max(w, h, 1));
     const sw = Math.max(8, Math.round(w * scale));
     const sh = Math.max(8, Math.round(h * scale));
     const scaled = scale < 1 ? resizeRgbaBilinear(rgba, w, h, sw, sh) : rgba;
@@ -186,8 +179,7 @@
       const r = y * sw;
       for (let x = 1; x < sw - 1; x++) {
         const i = r + x;
-        const lap =
-          gray[i - sw] + gray[i - 1] - 4 * gray[i] + gray[i + 1] + gray[i + sw];
+        const lap = gray[i - sw] + gray[i - 1] - 4 * gray[i] + gray[i + 1] + gray[i + sw];
         sum += lap;
         sumSq += lap * lap;
         count++;
@@ -209,7 +201,21 @@
       if (diffs[i] < diffs[minDiff]) minDiff = i;
       if (diffs[i] > diffs[maxDiff]) maxDiff = i;
     }
-    return [pts[minSum], pts[minDiff], pts[maxSum], pts[maxDiff]];
+    const idxs = new Set([minSum, minDiff, maxSum, maxDiff]);
+    if (idxs.size === 4) {
+      return [pts[minSum], pts[minDiff], pts[maxSum], pts[maxDiff]];
+    }
+    // Centroid-angle fallback avoids duplicate corners on diamond-shaped quads
+    const cx = (pts[0][0] + pts[1][0] + pts[2][0] + pts[3][0]) * 0.25;
+    const cy = (pts[0][1] + pts[1][1] + pts[2][1] + pts[3][1]) * 0.25;
+    const sorted = pts
+      .slice()
+      .sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
+    let tlIdx = 0;
+    for (let i = 1; i < 4; i++) {
+      if (sorted[i][0] + sorted[i][1] < sorted[tlIdx][0] + sorted[tlIdx][1]) tlIdx = i;
+    }
+    return [0, 1, 2, 3].map((k) => sorted[(tlIdx + k) % 4]);
   }
 
   function convexHull(points) {
@@ -248,7 +254,7 @@
   }
 
   function simplifyClosedPolygon(hull, targetCount) {
-    let pts = hull.slice();
+    const pts = hull.slice();
     while (pts.length > targetCount) {
       let minDropArea = Infinity;
       let dropIdx = -1;
@@ -274,14 +280,13 @@
   }
 
   function detectDocumentCorners(rgba, w, h) {
-    const scale = Math.min(1, 360 / Math.max(w, h, 1));
+    const scale = Math.min(1, 320 / Math.max(w, h, 1));
     const sw = Math.max(32, Math.round(w * scale));
     const sh = Math.max(32, Math.round(h * scale));
     const small = scale < 1 ? resizeRgbaBilinear(rgba, w, h, sw, sh) : rgba;
-    const gray = morphCloseGray(toGrayscale(small, sw, sh), sw, sh, 4);
+    const gray = morphCloseGray(toGrayscale(small, sw, sh), sw, sh, 3);
     const blurred = boxBlurGray(gray, sw, sh, 2);
 
-    // Sobel gradient magnitude
     const grad = new Uint16Array(sw * sh);
     let maxGrad = 0;
     for (let y = 1; y < sh - 1; y++) {
@@ -322,7 +327,9 @@
           const idx = queue[head++];
           const px = idx % sw;
           const py = (idx / sw) | 0;
-          compPts.push([px, py]);
+          if ((head & 1) === 1 || tail < 300) {
+            compPts.push([px, py]);
+          }
 
           for (let dy = -2; dy <= 2; dy++) {
             const ny = py + dy;
@@ -339,7 +346,7 @@
           }
         }
 
-        if (compPts.length < 40) continue;
+        if (tail < 40 || compPts.length < 16) continue;
         const hull = convexHull(compPts);
         if (hull.length < 4) continue;
         const quad = simplifyClosedPolygon(hull, 4);
@@ -387,7 +394,7 @@
       M[maxRow] = tmp;
 
       const pivot = M[col][col];
-      if (Math.abs(pivot) < 1e-12) throw new Error("특이 행렬로 원근 변환을 계산할 수 없습니다.");
+      if (Math.abs(pivot) < 1e-10) return null;
       for (let c = col; c <= n; c++) M[col][c] /= pivot;
       for (let r = 0; r < n; r++) {
         if (r === col) continue;
@@ -398,7 +405,6 @@
     return M.map((row) => row[n]);
   }
 
-  // Maps destination (u, v) -> source (x, y)
   function computeHomography(dstPts, srcPts) {
     const A = [];
     const b = [];
@@ -411,6 +417,7 @@
       b.push(y);
     }
     const h = solveLinearSystem(A, b);
+    if (!h) return null;
     return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1.0];
   }
 
@@ -422,8 +429,9 @@
       [0, targetH - 1],
     ];
     const H = computeHomography(dstPts, srcPts);
-    const out = new Uint8ClampedArray(targetW * targetH * 4);
+    if (!H) return null;
 
+    const out = new Uint8ClampedArray(targetW * targetH * 4);
     for (let v = 0; v < targetH; v++) {
       const h01v = H[1] * v + H[2];
       const h34v = H[4] * v + H[5];
@@ -431,13 +439,14 @@
 
       for (let u = 0; u < targetW; u++) {
         const denom = H[6] * u + h67v;
+        if (Math.abs(denom) < 1e-8) continue;
         const sx = Math.min(w - 1, Math.max(0, (H[0] * u + h01v) / denom));
         const sy = Math.min(h - 1, Math.max(0, (H[3] * u + h34v) / denom));
 
-        const x0 = Math.floor(sx);
-        const y0 = Math.floor(sy);
-        const x1 = Math.min(w - 1, x0 + 1);
-        const y1 = Math.min(h - 1, y0 + 1);
+        const x0 = sx | 0;
+        const y0 = sy | 0;
+        const x1 = x0 + 1 < w ? x0 + 1 : x0;
+        const y1 = y0 + 1 < h ? y0 + 1 : y0;
         const wx = sx - x0;
         const wy = sy - y0;
         const w00 = (1 - wx) * (1 - wy);
@@ -484,7 +493,7 @@
     let targetW = Math.round(Math.max(Math.hypot(tr[0] - tl[0], tr[1] - tl[1]), Math.hypot(br[0] - bl[0], br[1] - bl[1])));
     let targetH = Math.round(Math.max(Math.hypot(bl[0] - tl[0], bl[1] - tl[1]), Math.hypot(br[0] - tr[0], br[1] - tr[1])));
     if (targetW < 32 || targetH < 32) {
-      throw new Error("선택된 문서 영역이 너무 작습니다.");
+      throw new Error("선택된 문서 영역이 너무 작습니다. 모서리 4점을 넓게 지정하세요.");
     }
     const maxSide = Math.max(targetW, targetH);
     if (maxSide > MAX_WORKING_SIDE) {
@@ -492,7 +501,11 @@
       targetW = Math.max(32, Math.round(targetW * r));
       targetH = Math.max(32, Math.round(targetH * r));
     }
-    return warpByQuadPixels(rgba, w, h, ordered, targetW, targetH);
+    const warped = warpByQuadPixels(rgba, w, h, ordered, targetW, targetH);
+    if (!warped) {
+      throw new Error("모서리 좌표가 일직선이거나 겹쳐 원근 보정을 할 수 없습니다.");
+    }
+    return warped;
   }
 
   function rotateImage(rgba, w, h, angleDeg) {
@@ -557,36 +570,35 @@
   }
 
   function deskewImage(rgba, w, h, maxSkewDeg = 10.0) {
-    const scale = Math.min(1, 360 / Math.max(w, h, 1));
+    const scale = Math.min(1, 320 / Math.max(w, h, 1));
     const sw = Math.max(32, Math.round(w * scale));
     const sh = Math.max(32, Math.round(h * scale));
     const small = scale < 1 ? resizeRgbaBilinear(rgba, w, h, sw, sh) : rgba;
     const gray = toGrayscale(small, sw, sh);
     const t = otsuThreshold(gray);
 
-    const fg = new Uint8Array(sw * sh);
-    let fgCount = 0;
-    for (let i = 0; i < gray.length; i++) {
-      if (gray[i] < t) {
-        fg[i] = 1;
-        fgCount++;
+    const fgX = [];
+    const fgY = [];
+    for (let y = 0; y < sh; y += 2) {
+      for (let x = 0; x < sw; x += 2) {
+        if (gray[y * sw + x] < t) {
+          fgX.push(x - sw * 0.5);
+          fgY.push(y - sh * 0.5);
+        }
       }
     }
-    if (fgCount < 40) return { data: new Uint8ClampedArray(rgba), width: w, height: h, angle: 0 };
+    if (fgX.length < 30) return { data: new Uint8ClampedArray(rgba), width: w, height: h, angle: 0 };
 
+    const bins = new Int32Array(sh + 40);
+    const cyOff = sh * 0.5 + 20;
     function scoreAngle(deg) {
       const rad = (deg * Math.PI) / 180;
       const cosA = Math.cos(rad);
       const sinA = Math.sin(rad);
-      const cx = sw * 0.5;
-      const cy = sh * 0.5;
-      const bins = new Int32Array(sh + 40);
-      for (let y = 0; y < sh; y += 2) {
-        for (let x = 0; x < sw; x += 2) {
-          if (!fg[y * sw + x]) continue;
-          const ry = Math.round((x - cx) * (-sinA) + (y - cy) * cosA + cy + 20);
-          if (ry >= 0 && ry < bins.length) bins[ry]++;
-        }
+      bins.fill(0);
+      for (let i = 0; i < fgX.length; i++) {
+        const ry = Math.round(-fgX[i] * sinA + fgY[i] * cosA + cyOff);
+        if (ry >= 0 && ry < bins.length) bins[ry]++;
       }
       let energy = 0;
       for (let i = 0; i < bins.length; i++) energy += bins[i] * bins[i];
@@ -633,10 +645,10 @@
         const dx = x - ncx;
         const sx = Math.min(w - 1, Math.max(0, dx * cosA - dy * sinA + cx));
         const sy = Math.min(h - 1, Math.max(0, dx * sinA + dy * cosA + cy));
-        const x0 = Math.floor(sx);
-        const y0 = Math.floor(sy);
-        const x1 = Math.min(w - 1, x0 + 1);
-        const y1 = Math.min(h - 1, y0 + 1);
+        const x0 = sx | 0;
+        const y0 = sy | 0;
+        const x1 = x0 + 1 < w ? x0 + 1 : x0;
+        const y1 = y0 + 1 < h ? y0 + 1 : y0;
         const wx = sx - x0;
         const wy = sy - y0;
         const w00 = (1 - wx) * (1 - wy);
@@ -667,7 +679,7 @@
       return { data: resizeRgbaBilinear(rgba, w, h, tw, th), width: tw, height: th };
     }
     if (shortSide < MIN_ENHANCED_SHORT_SIDE) {
-      let s = Math.min(2.2, MIN_ENHANCED_SHORT_SIDE / Math.max(shortSide, 1));
+      let s = Math.min(2.0, MIN_ENHANCED_SHORT_SIDE / Math.max(shortSide, 1));
       if (longSide * s > MAX_WORKING_SIDE) s = MAX_WORKING_SIDE / Math.max(longSide, 1);
       if (s > 1.05) {
         const tw = Math.max(1, Math.round(w * s));
@@ -678,14 +690,14 @@
     return { data: new Uint8ClampedArray(rgba), width: w, height: h };
   }
 
-  function unsharpMaskRgba(rgba, w, h, amount = 0.38) {
+  function unsharpMaskRgba(rgba, w, h, amount = 0.35) {
     const out = new Uint8ClampedArray(rgba.length);
     for (let y = 0; y < h; y++) {
-      const ym = Math.max(0, y - 1);
-      const yp = Math.min(h - 1, y + 1);
+      const ym = y > 0 ? y - 1 : 0;
+      const yp = y + 1 < h ? y + 1 : y;
       for (let x = 0; x < w; x++) {
-        const xm = Math.max(0, x - 1);
-        const xp = Math.min(w - 1, x + 1);
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x + 1 < w ? x + 1 : x;
         const c = (y * w + x) * 4;
         const n = (ym * w + x) * 4;
         const s = (yp * w + x) * 4;
@@ -721,18 +733,16 @@
       return { data: unsharpMaskRgba(out, dw, dh, 0.34), width: dw, height: dh };
     }
 
-    // Illumination normalization for auto_scan & bw_scan
     const lum = toGrayscale(src, dw, dh);
-    const smallW = Math.max(24, (dw / 6) | 0);
-    const smallH = Math.max(24, (dh / 6) | 0);
+    const smallW = Math.max(24, (dw / 8) | 0);
+    const smallH = Math.max(24, (dh / 8) | 0);
     const lumSmall = resizeGrayBilinear(lum, dw, dh, smallW, smallH);
-    const k = Math.max(5, Math.min(18, (Math.min(smallW, smallH) / 10) | 0));
+    const k = Math.max(4, Math.min(12, (Math.min(smallW, smallH) / 10) | 0));
     const closed = morphCloseGray(lumSmall, smallW, smallH, k);
-    const bgSmall = boxBlurGray(closed, smallW, smallH, Math.max(3, (k / 2) | 0));
+    const bgSmall = boxBlurGray(closed, smallW, smallH, Math.max(2, (k / 2) | 0));
     const bg = resizeGrayBilinear(bgSmall, smallW, smallH, dw, dh);
 
     if (mode === "bw_scan") {
-      // Integral-image adaptive thresholding blended with normalized luminance
       const norm = new Uint8Array(dw * dh);
       const integral = new Float64Array((dw + 1) * (dh + 1));
       for (let y = 0; y < dh; y++) {
@@ -774,7 +784,6 @@
       return { data: unsharpMaskRgba(out, dw, dh, 0.25), width: dw, height: dh };
     }
 
-    // auto_scan: scale RGB by illumination ratio so paper turns clean white while ink stays crisp
     const out = new Uint8ClampedArray(src.length);
     for (let i = 0, p = 0; i < lum.length; i++, p += 4) {
       const denom = bg[i] > 20 ? bg[i] : 20;
@@ -786,7 +795,7 @@
       out[p + 2] = Math.min(255, Math.max(0, src[p + 2] * ratio)) | 0;
       out[p + 3] = 255;
     }
-    return { data: unsharpMaskRgba(out, dw, dh, 0.36), width: dw, height: dh };
+    return { data: unsharpMaskRgba(out, dw, dh, 0.35), width: dw, height: dh };
   }
 
   function addWhitePadding(rgba, w, h, pad) {
@@ -802,7 +811,6 @@
     return { data: out, width: pw, height: ph };
   }
 
-  // Exact minimum-area rotated bounding rect via rotating calipers on convex hull
   function minAreaRectFromPoints(points) {
     const hull = convexHull(points);
     if (hull.length === 0) return null;
@@ -821,7 +829,6 @@
 
     let bestArea = Infinity;
     let best = null;
-
     for (let i = 0; i < hull.length; i++) {
       const p1 = hull[i];
       const p2 = hull[(i + 1) % hull.length];
@@ -879,29 +886,25 @@
   }
 
   function dbBoxesFromProbMap(probMap, mapW, mapH, origW, origH, thresh = 0.3, boxThresh = 0.45, unclipRatio = 1.75) {
-    const mask = new Uint8Array(mapW * mapH);
-    for (let i = 0; i < probMap.length; i++) {
-      if (probMap[i] > thresh) mask[i] = 1;
-    }
-
-    // 2x2 dilation matching DBPostProcess(use_dilation=True)
-    const dilated = new Uint8Array(mapW * mapH);
+    const total = mapW * mapH;
+    const dilated = new Uint8Array(total);
     for (let y = 0; y < mapH; y++) {
+      const row = y * mapW;
       for (let x = 0; x < mapW; x++) {
-        const i = y * mapW + x;
-        if (
-          mask[i] ||
-          (x + 1 < mapW && mask[i + 1]) ||
-          (y + 1 < mapH && mask[i + mapW]) ||
-          (x + 1 < mapW && y + 1 < mapH && mask[i + mapW + 1])
-        ) {
+        const i = row + x;
+        if (probMap[i] > thresh) {
           dilated[i] = 1;
+          if (x + 1 < mapW) dilated[i + 1] = 1;
+          if (y + 1 < mapH) {
+            dilated[i + mapW] = 1;
+            if (x + 1 < mapW) dilated[i + mapW + 1] = 1;
+          }
         }
       }
     }
 
-    const visited = new Uint8Array(mapW * mapH);
-    const queue = new Int32Array(mapW * mapH);
+    const visited = new Uint8Array(total);
+    const queue = new Int32Array(total);
     const boxes = [];
 
     for (let y = 0; y < mapH; y++) {
@@ -920,7 +923,9 @@
           const idx = queue[head++];
           const px = idx % mapW;
           const py = (idx / mapW) | 0;
-          pts.push([px, py]);
+          if (tail < 200 || (head & 1) === 1) {
+            pts.push([px, py]);
+          }
           probSum += probMap[idx];
 
           for (let dy = -1; dy <= 1; dy++) {
@@ -938,11 +943,11 @@
           }
         }
 
-        if (pts.length < 4) continue;
+        if (tail < 4 || pts.length < 3) continue;
         const rect = minAreaRectFromPoints(pts);
         if (!rect || Math.min(rect.w, rect.h) < 3) continue;
 
-        const score = probSum / pts.length;
+        const score = probSum / tail;
         if (score < boxThresh) continue;
 
         const area = rect.w * rect.h;
@@ -964,11 +969,7 @@
           Math.min(origH, Math.max(0, Math.round((py / mapH) * origH))),
         ]);
 
-        const xSorted = rawPts.slice().sort((a, b) => a[0] - b[0]);
-        const leftMost = xSorted.slice(0, 2).sort((a, b) => a[1] - b[1]);
-        const rightMost = xSorted.slice(2, 4).sort((a, b) => a[1] - b[1]);
-        const ordered = [leftMost[0], rightMost[0], rightMost[1], leftMost[1]];
-
+        const ordered = orderQuadPoints(rawPts);
         const bw = Math.hypot(ordered[0][0] - ordered[1][0], ordered[0][1] - ordered[1][1]);
         const bh = Math.hypot(ordered[0][0] - ordered[3][0], ordered[0][1] - ordered[3][1]);
         if (bw > 3 && bh > 3) boxes.push(ordered);
@@ -1003,6 +1004,7 @@
       Math.round(Math.max(Math.hypot(tl[0] - bl[0], tl[1] - bl[1]), Math.hypot(tr[0] - br[0], tr[1] - br[1])))
     );
     const warped = warpByQuadPixels(rgba, w, h, [tl, tr, br, bl], cropW, cropH);
+    if (!warped) return null;
     if (warped.height / Math.max(warped.width, 1) >= 1.5) {
       return rotateImage(warped.data, warped.width, warped.height, 270);
     }

@@ -4,6 +4,8 @@
   const state = {
     inputMode: "camera", // "camera" | "upload"
     stream: null,
+    cameraToken: 0,
+    docToken: 0,
     focusTimer: null,
     currentBlob: null,
     sourceImageEl: null,
@@ -20,6 +22,7 @@
     rotateDeg: 0,
     lastOcrResult: null,
     busy: false,
+    capturing: false,
   };
 
   const els = {
@@ -105,6 +108,7 @@
 
   // -------------------- Camera Handling --------------------
   function stopCamera() {
+    state.cameraToken++;
     if (state.focusTimer) {
       clearInterval(state.focusTimer);
       state.focusTimer = null;
@@ -113,8 +117,10 @@
       state.stream.getTracks().forEach((t) => t.stop());
       state.stream = null;
     }
+    els.videoPreview.onloadedmetadata = null;
     els.videoPreview.srcObject = null;
     els.btnCapture.disabled = true;
+    els.btnCapture.textContent = "촬영 (Space)";
   }
 
   async function populateCameraList(activeDeviceId = "") {
@@ -203,8 +209,31 @@
     }, 280);
   }
 
+  async function requestCameraStreamWithFallback(deviceId) {
+    const hd = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
+    if (deviceId) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: { ...hd, deviceId: { exact: deviceId } },
+          audio: false,
+        });
+      } catch (_) {
+        // Fallback when camera hardware rejects exact deviceId immediately after stop()
+      }
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: { ...hd, facingMode: { ideal: "environment" } },
+        audio: false,
+      });
+    } catch (_) {
+      return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+  }
+
   async function startCamera(deviceId = "") {
     stopCamera();
+    const myToken = ++state.cameraToken;
     els.cameraPlaceholder.classList.add("hidden");
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -213,22 +242,15 @@
       return;
     }
 
-    const videoConstraints = {
-      width: { ideal: 1920 },
-      height: { ideal: 1080 },
-      frameRate: { ideal: 30 },
-    };
-    if (deviceId) {
-      videoConstraints.deviceId = { exact: deviceId };
-    } else {
-      videoConstraints.facingMode = { ideal: "environment" };
-    }
+    await new Promise((r) => setTimeout(r, 120));
+    if (myToken !== state.cameraToken) return;
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: videoConstraints,
-        audio: false,
-      });
+      const stream = await requestCameraStreamWithFallback(deviceId);
+      if (myToken !== state.cameraToken) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       state.stream = stream;
       els.videoPreview.srcObject = stream;
 
@@ -244,62 +266,90 @@
         }
       }
 
-      els.videoPreview.onloadedmetadata = () => {
+      const activateReadyCamera = () => {
+        if (myToken !== state.cameraToken || !els.videoPreview.videoWidth) return;
         const vw = els.videoPreview.videoWidth;
         const vh = els.videoPreview.videoHeight;
         els.camResBadge.textContent = `${vw} × ${vh}`;
         els.btnCapture.disabled = false;
+        els.btnCapture.textContent = "촬영 (Space)";
         startFocusMonitor();
       };
+
+      els.videoPreview.onloadedmetadata = activateReadyCamera;
+      await els.videoPreview.play().catch(() => {});
+      if (els.videoPreview.readyState >= 1) {
+        activateReadyCamera();
+      }
     } catch (err) {
+      if (myToken !== state.cameraToken) return;
       els.cameraPlaceholder.classList.remove("hidden");
       els.cameraErrorText.textContent = `카메라를 열 수 없습니다 (${err.name || err.message}). 권한을 확인하거나 이미지 업로드를 이용하세요.`;
     }
   }
 
   async function captureSharpestBurstFrame() {
+    if (state.capturing || state.busy) return;
     const video = els.videoPreview;
     if (!video.videoWidth || !video.videoHeight) return;
 
+    state.capturing = true;
     els.btnCapture.disabled = true;
     els.btnCapture.textContent = "최적 프레임 포착 중...";
 
-    const vw = video.videoWidth;
-    const vh = video.videoHeight;
-    const mirrored = els.chkMirror.checked;
+    try {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const mirrored = els.chkMirror.checked;
 
-    const frames = [];
-    for (let i = 0; i < 4; i++) {
-      const canvas = document.createElement("canvas");
-      canvas.width = vw;
-      canvas.height = vh;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (mirrored) {
-        ctx.translate(vw, 0);
-        ctx.scale(-1, 1);
-      }
-      ctx.drawImage(video, 0, 0, vw, vh);
-      const score = computeCanvasSharpness(ctx, vw, vh);
-      frames.push({ canvas, score });
-      if (i < 3) await new Promise((r) => setTimeout(r, 85));
-    }
+      const workCanvas = document.createElement("canvas");
+      workCanvas.width = vw;
+      workCanvas.height = vh;
+      const workCtx = workCanvas.getContext("2d", { willReadFrequently: true });
 
-    frames.sort((a, b) => b.score - a.score);
-    const best = frames[0];
+      const bestCanvas = document.createElement("canvas");
+      bestCanvas.width = vw;
+      bestCanvas.height = vh;
+      const bestCtx = bestCanvas.getContext("2d", { willReadFrequently: true });
 
-    best.canvas.toBlob(
-      async (blob) => {
-        els.btnCapture.disabled = false;
-        els.btnCapture.textContent = "선명한 프레임 촬영";
-        if (!blob) {
-          showToast("촬영 데이터 생성에 실패했습니다.");
-          return;
+      let bestScore = -1;
+      for (let i = 0; i < 3; i++) {
+        if (!state.stream || !video.videoWidth) break;
+        workCtx.save();
+        if (mirrored) {
+          workCtx.translate(vw, 0);
+          workCtx.scale(-1, 1);
         }
-        await loadDocumentBlob(blob, "camera_capture.jpg");
-      },
-      "image/jpeg",
-      0.95
-    );
+        workCtx.drawImage(video, 0, 0, vw, vh);
+        workCtx.restore();
+        const score = computeCanvasSharpness(workCtx, vw, vh);
+        if (score >= bestScore) {
+          bestScore = score;
+          bestCtx.drawImage(workCanvas, 0, 0);
+        }
+        if (i < 2) await new Promise((r) => setTimeout(r, 70));
+      }
+
+      if (bestScore < 0) {
+        showToast("카메라 프레임 캡처에 실패했습니다. 다시 시도해 주세요.");
+        return;
+      }
+
+      const blob = await new Promise((resolve) => bestCanvas.toBlob(resolve, "image/jpeg", 0.94));
+      if (!blob) {
+        showToast("촬영 데이터 생성에 실패했습니다.");
+        return;
+      }
+      await loadDocumentBlob(blob, "camera_capture.jpg");
+    } catch (err) {
+      showToast(`촬영 오류: ${err.message}`);
+    } finally {
+      state.capturing = false;
+      els.btnCapture.textContent = "촬영 (Space)";
+      if (state.stream && els.videoPreview.videoWidth && !state.currentBlob) {
+        els.btnCapture.disabled = false;
+      }
+    }
   }
 
   // -------------------- Corner Editor & Image Loading --------------------
@@ -607,12 +657,15 @@
 
   // -------------------- Navigation & Events --------------------
   function resetToInputMode(mode) {
+    state.docToken++;
     state.inputMode = mode;
+    state.capturing = false;
     state.currentBlob = null;
     state.sourceImageEl = null;
     state.lastOcrResult = null;
     state.processedPreviewUrl = null;
     state.sourcePreviewUrl = null;
+    setBusy(false);
 
     els.editorView.classList.add("hidden");
     els.btnRetake.classList.add("hidden");
@@ -654,6 +707,20 @@
   });
   els.btnRetryCamera.addEventListener("click", () => startCamera(els.cameraSelect.value));
   els.btnCapture.addEventListener("click", captureSharpestBurstFrame);
+
+  window.addEventListener("keydown", (e) => {
+    if (
+      e.code === "Space" &&
+      state.inputMode === "camera" &&
+      !state.currentBlob &&
+      !els.btnCapture.disabled &&
+      document.activeElement &&
+      !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(document.activeElement.tagName)
+    ) {
+      e.preventDefault();
+      captureSharpestBurstFrame();
+    }
+  });
 
   // Upload & Drag/Drop & Clipboard Paste
   els.btnBrowseFile.addEventListener("click", (e) => {
