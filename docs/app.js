@@ -1,0 +1,882 @@
+(() => {
+  "use strict";
+
+  const state = {
+    inputMode: "camera",
+    stream: null,
+    focusTimer: null,
+    sourceImageData: null, // { buffer, width, height }
+    sourceImageEl: null,
+    sourcePreviewUrl: null,
+    processedPreviewUrl: null,
+    showingBeforeCompare: false,
+    corners: [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ],
+    dragCornerIdx: -1,
+    rotateDeg: 0,
+    lastOcrResult: null,
+    busy: false,
+    worker: null,
+    nextReqId: 1,
+    pendingRequests: new Map(),
+  };
+
+  const els = {
+    healthBadge: document.getElementById("healthBadge"),
+    tabCamera: document.getElementById("tabCamera"),
+    tabUpload: document.getElementById("tabUpload"),
+    btnRetake: document.getElementById("btnRetake"),
+
+    cameraView: document.getElementById("cameraView"),
+    uploadView: document.getElementById("uploadView"),
+    editorView: document.getElementById("editorView"),
+
+    cameraSelect: document.getElementById("cameraSelect"),
+    chkMirror: document.getElementById("chkMirror"),
+    camResBadge: document.getElementById("camResBadge"),
+    videoPreview: document.getElementById("videoPreview"),
+    cameraPlaceholder: document.getElementById("cameraPlaceholder"),
+    cameraErrorText: document.getElementById("cameraErrorText"),
+    btnRetryCamera: document.getElementById("btnRetryCamera"),
+    focusBarFill: document.getElementById("focusBarFill"),
+    focusStatusText: document.getElementById("focusStatusText"),
+    btnCapture: document.getElementById("btnCapture"),
+
+    dropZone: document.getElementById("dropZone"),
+    fileInput: document.getElementById("fileInput"),
+    btnBrowseFile: document.getElementById("btnBrowseFile"),
+
+    cornerCanvas: document.getElementById("cornerCanvas"),
+    btnAutoCorners: document.getElementById("btnAutoCorners"),
+    btnFullCorners: document.getElementById("btnFullCorners"),
+    enhanceMode: document.getElementById("enhanceMode"),
+    btnRotateLeft: document.getElementById("btnRotateLeft"),
+    btnRotateRight: document.getElementById("btnRotateRight"),
+    chkDeskew: document.getElementById("chkDeskew"),
+    btnPreview: document.getElementById("btnPreview"),
+    btnRunOcr: document.getElementById("btnRunOcr"),
+
+    chkShowBoxes: document.getElementById("chkShowBoxes"),
+    btnToggleCompare: document.getElementById("btnToggleCompare"),
+    statsBar: document.getElementById("statsBar"),
+    previewEmpty: document.getElementById("previewEmpty"),
+    previewStage: document.getElementById("previewStage"),
+    resultImage: document.getElementById("resultImage"),
+    overlaySvg: document.getElementById("overlaySvg"),
+    ocrTextOutput: document.getElementById("ocrTextOutput"),
+    btnCopyText: document.getElementById("btnCopyText"),
+    btnDownloadTxt: document.getElementById("btnDownloadTxt"),
+    blockInspector: document.getElementById("blockInspector"),
+    toast: document.getElementById("toast"),
+  };
+
+  let toastTimeout = null;
+  function showToast(msg, durationMs = 2600) {
+    els.toast.textContent = msg;
+    els.toast.classList.remove("hidden");
+    clearTimeout(toastTimeout);
+    toastTimeout = setTimeout(() => els.toast.classList.add("hidden"), durationMs);
+  }
+
+  function setBusy(isBusy, label = "") {
+    state.busy = isBusy;
+    els.btnPreview.disabled = isBusy || !state.sourceImageData;
+    els.btnRunOcr.disabled = isBusy || !state.sourceImageData;
+    els.btnRunOcr.textContent = isBusy ? label || "처리 중..." : "OCR 텍스트 인식 실행";
+  }
+
+  // -------------------- OCR Web Worker Bridge --------------------
+  function initWorker() {
+    if (state.worker) return;
+    const worker = new Worker("./ocr_worker.js");
+    worker.onmessage = (evt) => {
+      const msg = evt.data;
+      if (msg.type === "status") {
+        if (state.busy) {
+          els.btnRunOcr.textContent = msg.message;
+        }
+        return;
+      }
+      const pending = state.pendingRequests.get(msg.id);
+      if (!pending) return;
+      state.pendingRequests.delete(msg.id);
+      if (msg.ok) pending.resolve(msg.result);
+      else pending.reject(new Error(msg.error || "워커 처리 오류"));
+    };
+    worker.onerror = (err) => {
+      els.healthBadge.textContent = "OCR 엔진 초기화 오류";
+      els.healthBadge.className = "status-pill error";
+      showToast(`워커 오류: ${err.message || "스크립트 로드 실패"}`);
+    };
+    state.worker = worker;
+  }
+
+  function callWorker(action, payload, transfer = []) {
+    initWorker();
+    const id = state.nextReqId++;
+    return new Promise((resolve, reject) => {
+      state.pendingRequests.set(id, { resolve, reject });
+      state.worker.postMessage({ id, action, payload }, transfer);
+    });
+  }
+
+  async function warmupEngine() {
+    try {
+      await callWorker("init", {});
+      els.healthBadge.textContent = "브라우저 로컬 PP-OCRv5 한국어 준비 완료";
+      els.healthBadge.className = "status-pill ready";
+    } catch (err) {
+      els.healthBadge.textContent = "OCR 모델 로드 실패";
+      els.healthBadge.className = "status-pill error";
+      showToast(`엔진 초기화 실패: ${err.message}`);
+    }
+  }
+
+  function rgbaBufferToJpegUrl(buffer, width, height, quality = 0.92) {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    const imgData = new ImageData(new Uint8ClampedArray(buffer), width, height);
+    ctx.putImageData(imgData, 0, 0);
+    return canvas.toDataURL("image/jpeg", quality);
+  }
+
+  async function decodeBlobToSourceImage(blob) {
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    let w, h, drawable, cleanup;
+
+    if (typeof createImageBitmap === "function") {
+      const bmp = await createImageBitmap(blob);
+      w = bmp.width;
+      h = bmp.height;
+      drawable = bmp;
+      cleanup = () => bmp.close();
+    } else {
+      const url = URL.createObjectURL(blob);
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("이미지를 디코딩할 수 없습니다."));
+        el.src = url;
+      });
+      w = img.naturalWidth || img.width;
+      h = img.naturalHeight || img.height;
+      drawable = img;
+      cleanup = () => URL.revokeObjectURL(url);
+    }
+
+    try {
+      const maxDim = 2400;
+      const scale = Math.min(1, maxDim / Math.max(w, h, 1));
+      const tw = Math.max(1, Math.round(w * scale));
+      const th = Math.max(1, Math.round(h * scale));
+      canvas.width = tw;
+      canvas.height = th;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, tw, th);
+      ctx.drawImage(drawable, 0, 0, tw, th);
+      const imgData = ctx.getImageData(0, 0, tw, th);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+      return {
+        buffer: imgData.data.buffer,
+        width: tw,
+        height: th,
+        dataUrl,
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  // -------------------- Camera Handling --------------------
+  function stopCamera() {
+    if (state.focusTimer) {
+      clearInterval(state.focusTimer);
+      state.focusTimer = null;
+    }
+    if (state.stream) {
+      state.stream.getTracks().forEach((t) => t.stop());
+      state.stream = null;
+    }
+    els.videoPreview.srcObject = null;
+    els.btnCapture.disabled = true;
+  }
+
+  async function populateCameraList(activeDeviceId = "") {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter((d) => d.kind === "videoinput");
+    els.cameraSelect.innerHTML = "";
+    if (cams.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "연결된 카메라 없음";
+      els.cameraSelect.appendChild(opt);
+      return;
+    }
+    cams.forEach((cam, idx) => {
+      const opt = document.createElement("option");
+      opt.value = cam.deviceId;
+      opt.textContent = cam.label || `카메라 ${idx + 1}`;
+      if (activeDeviceId && cam.deviceId === activeDeviceId) {
+        opt.selected = true;
+      }
+      els.cameraSelect.appendChild(opt);
+    });
+  }
+
+  function computeCanvasSharpness(ctx, w, h) {
+    const roiW = Math.min(320, w);
+    const roiH = Math.min(240, h);
+    const sx = Math.floor((w - roiW) / 2);
+    const sy = Math.floor((h - roiH) / 2);
+    const data = ctx.getImageData(sx, sy, roiW, roiH).data;
+
+    let sumLap = 0;
+    let count = 0;
+    const lum = (idx) => data[idx] * 0.299 + data[idx + 1] * 0.587 + data[idx + 2] * 0.114;
+
+    for (let y = 1; y < roiH - 1; y += 2) {
+      for (let x = 1; x < roiW - 1; x += 2) {
+        const i = (y * roiW + x) * 4;
+        const c = lum(i);
+        const l = lum(i - 4);
+        const r = lum(i + 4);
+        const u = lum(i - roiW * 4);
+        const d = lum(i + roiW * 4);
+        const lap = Math.abs(4 * c - l - r - u - d);
+        sumLap += lap * lap;
+        count++;
+      }
+    }
+    return count > 0 ? sumLap / count : 0;
+  }
+
+  function startFocusMonitor() {
+    if (state.focusTimer) clearInterval(state.focusTimer);
+    const probeCanvas = document.createElement("canvas");
+    const probeCtx = probeCanvas.getContext("2d", { willReadFrequently: true });
+
+    state.focusTimer = setInterval(() => {
+      const video = els.videoPreview;
+      if (!video.videoWidth || !video.videoHeight || video.paused) return;
+      const scale = Math.min(1, 480 / video.videoWidth);
+      const pw = Math.max(64, Math.round(video.videoWidth * scale));
+      const ph = Math.max(64, Math.round(video.videoHeight * scale));
+      probeCanvas.width = pw;
+      probeCanvas.height = ph;
+      probeCtx.drawImage(video, 0, 0, pw, ph);
+
+      const score = computeCanvasSharpness(probeCtx, pw, ph);
+      const pct = Math.min(100, Math.round((score / 180) * 100));
+      els.focusBarFill.style.width = `${pct}%`;
+
+      if (pct >= 45) {
+        els.focusBarFill.style.backgroundColor = "var(--success)";
+        els.focusStatusText.textContent = "초점 선명";
+        els.focusStatusText.style.color = "#34d399";
+      } else if (pct >= 20) {
+        els.focusBarFill.style.backgroundColor = "var(--warn)";
+        els.focusStatusText.textContent = "보통";
+        els.focusStatusText.style.color = "#fbbf24";
+      } else {
+        els.focusBarFill.style.backgroundColor = "var(--danger)";
+        els.focusStatusText.textContent = "흐림 주의";
+        els.focusStatusText.style.color = "#f87171";
+      }
+    }, 280);
+  }
+
+  async function startCamera(deviceId = "") {
+    stopCamera();
+    els.cameraPlaceholder.classList.add("hidden");
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      els.cameraPlaceholder.classList.remove("hidden");
+      els.cameraErrorText.textContent = "현재 브라우저는 카메라 API를 지원하지 않습니다. 업로드 탭을 이용하세요.";
+      return;
+    }
+
+    const videoConstraints = {
+      width: { ideal: 1920 },
+      height: { ideal: 1080 },
+      frameRate: { ideal: 30 },
+    };
+    if (deviceId) {
+      videoConstraints.deviceId = { exact: deviceId };
+    } else {
+      videoConstraints.facingMode = { ideal: "environment" };
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
+        audio: false,
+      });
+      state.stream = stream;
+      els.videoPreview.srcObject = stream;
+
+      const track = stream.getVideoTracks()[0];
+      const settings = track.getSettings ? track.getSettings() : {};
+      await populateCameraList(settings.deviceId || deviceId);
+
+      if (track.getCapabilities && track.applyConstraints) {
+        const caps = track.getCapabilities();
+        if (caps.focusMode && caps.focusMode.includes("continuous")) {
+          track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
+        }
+      }
+
+      els.videoPreview.onloadedmetadata = () => {
+        els.camResBadge.textContent = `${els.videoPreview.videoWidth} × ${els.videoPreview.videoHeight}`;
+        els.btnCapture.disabled = false;
+        startFocusMonitor();
+      };
+    } catch (err) {
+      els.cameraPlaceholder.classList.remove("hidden");
+      els.cameraErrorText.textContent = `카메라를 열 수 없습니다 (${err.name || err.message}). 권한을 확인하거나 이미지 업로드를 이용하세요.`;
+    }
+  }
+
+  async function captureSharpestBurstFrame() {
+    const video = els.videoPreview;
+    if (!video.videoWidth || !video.videoHeight) return;
+
+    els.btnCapture.disabled = true;
+    els.btnCapture.textContent = "최적 프레임 포착 중...";
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const mirrored = els.chkMirror.checked;
+
+    const frames = [];
+    for (let i = 0; i < 4; i++) {
+      const canvas = document.createElement("canvas");
+      canvas.width = vw;
+      canvas.height = vh;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (mirrored) {
+        ctx.translate(vw, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(video, 0, 0, vw, vh);
+      const score = computeCanvasSharpness(ctx, vw, vh);
+      frames.push({ canvas, ctx, score });
+      if (i < 3) await new Promise((r) => setTimeout(r, 85));
+    }
+
+    frames.sort((a, b) => b.score - a.score);
+    const best = frames[0];
+    const imgData = best.ctx.getImageData(0, 0, vw, vh);
+    const dataUrl = best.canvas.toDataURL("image/jpeg", 0.94);
+
+    els.btnCapture.disabled = false;
+    els.btnCapture.textContent = "선명한 프레임 촬영";
+
+    await loadDecodedImage({
+      buffer: imgData.data.buffer,
+      width: vw,
+      height: vh,
+      dataUrl,
+    });
+  }
+
+  // -------------------- Corner Editor & Image Loading --------------------
+  async function loadDocumentBlob(blob) {
+    setBusy(true, "이미지 디코딩 중...");
+    try {
+      const decoded = await decodeBlobToSourceImage(blob);
+      await loadDecodedImage(decoded);
+    } catch (err) {
+      showToast(`오류: ${err.message}`);
+      setBusy(false);
+    }
+  }
+
+  async function loadDecodedImage(decoded) {
+    stopCamera();
+    state.sourceImageData = {
+      buffer: decoded.buffer,
+      width: decoded.width,
+      height: decoded.height,
+    };
+    state.rotateDeg = 0;
+    state.lastOcrResult = null;
+    state.processedPreviewUrl = null;
+    state.showingBeforeCompare = false;
+    state.sourcePreviewUrl = decoded.dataUrl;
+    els.btnToggleCompare.disabled = true;
+
+    els.cameraView.classList.add("hidden");
+    els.uploadView.classList.add("hidden");
+    els.editorView.classList.remove("hidden");
+    els.btnRetake.classList.remove("hidden");
+    setBusy(true, "문서 영역 분석 중...");
+
+    try {
+      const transferBuf = state.sourceImageData.buffer.slice(0);
+      const data = await callWorker(
+        "detect-corners",
+        {
+          buffer: transferBuf,
+          width: state.sourceImageData.width,
+          height: state.sourceImageData.height,
+        },
+        [transferBuf]
+      );
+
+      state.corners = data.corners;
+      await renderCornerEditorImage(state.sourcePreviewUrl);
+
+      updateStatsChips({
+        원본크기: `${data.width}×${data.height}`,
+        초점선명도: data.sharpness,
+        문서탐지: data.detected ? "자동 감지됨" : "전체 영역",
+      });
+
+      await refreshPreview();
+    } catch (err) {
+      showToast(`오류: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function renderCornerEditorImage(dataUrl) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        state.sourceImageEl = img;
+        drawCornerCanvas();
+        resolve();
+      };
+      img.onerror = () => reject(new Error("미리보기 이미지 로드 실패"));
+      img.src = dataUrl;
+    });
+  }
+
+  function drawCornerCanvas() {
+    const img = state.sourceImageEl;
+    const canvas = els.cornerCanvas;
+    if (!img) return;
+
+    const maxW = 760;
+    const maxH = 440;
+    const scale = Math.min(maxW / img.width, maxH / img.height, 1);
+    const cw = Math.max(120, Math.round(img.width * scale));
+    const ch = Math.max(120, Math.round(img.height * scale));
+    canvas.width = cw;
+    canvas.height = ch;
+
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.drawImage(img, 0, 0, cw, ch);
+
+    const pts = state.corners.map(([nx, ny]) => [nx * cw, ny * ch]);
+
+    ctx.save();
+    ctx.fillStyle = "rgba(2, 6, 23, 0.45)";
+    ctx.beginPath();
+    ctx.rect(0, 0, cw, ch);
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    ctx.lineTo(pts[3][0], pts[3][1]);
+    ctx.lineTo(pts[2][0], pts[2][1]);
+    ctx.lineTo(pts[1][0], pts[1][1]);
+    ctx.closePath();
+    ctx.fill("evenodd");
+    ctx.restore();
+
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    pts.slice(1).forEach(([x, y]) => ctx.lineTo(x, y));
+    ctx.closePath();
+    ctx.stroke();
+
+    pts.forEach(([x, y], idx) => {
+      ctx.beginPath();
+      ctx.arc(x, y, idx === state.dragCornerIdx ? 10 : 8, 0, Math.PI * 2);
+      ctx.fillStyle = idx === state.dragCornerIdx ? "#10b981" : "#3b82f6";
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = "#ffffff";
+      ctx.stroke();
+    });
+  }
+
+  function getCanvasPointerPos(evt) {
+    const rect = els.cornerCanvas.getBoundingClientRect();
+    const clientX = evt.touches ? evt.touches[0].clientX : evt.clientX;
+    const clientY = evt.touches ? evt.touches[0].clientY : evt.clientY;
+    return {
+      x: ((clientX - rect.left) / rect.width) * els.cornerCanvas.width,
+      y: ((clientY - rect.top) / rect.height) * els.cornerCanvas.height,
+    };
+  }
+
+  function onCanvasPointerDown(evt) {
+    if (!state.sourceImageEl) return;
+    const { x, y } = getCanvasPointerPos(evt);
+    const cw = els.cornerCanvas.width;
+    const ch = els.cornerCanvas.height;
+    let bestIdx = -1;
+    let bestDist = 26;
+    state.corners.forEach(([nx, ny], idx) => {
+      const dist = Math.hypot(nx * cw - x, ny * ch - y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+    });
+    if (bestIdx !== -1) {
+      state.dragCornerIdx = bestIdx;
+      evt.preventDefault();
+      drawCornerCanvas();
+    }
+  }
+
+  function onCanvasPointerMove(evt) {
+    if (state.dragCornerIdx === -1) return;
+    evt.preventDefault();
+    const { x, y } = getCanvasPointerPos(evt);
+    const nx = Math.min(1, Math.max(0, x / els.cornerCanvas.width));
+    const ny = Math.min(1, Math.max(0, y / els.cornerCanvas.height));
+    state.corners[state.dragCornerIdx] = [Number(nx.toFixed(4)), Number(ny.toFixed(4))];
+    drawCornerCanvas();
+  }
+
+  function onCanvasPointerUp() {
+    if (state.dragCornerIdx !== -1) {
+      state.dragCornerIdx = -1;
+      drawCornerCanvas();
+    }
+  }
+
+  // -------------------- Preview & OCR Execution --------------------
+  function buildWorkerPayload() {
+    const transferBuf = state.sourceImageData.buffer.slice(0);
+    return {
+      payload: {
+        buffer: transferBuf,
+        width: state.sourceImageData.width,
+        height: state.sourceImageData.height,
+        corners: state.corners,
+        rotateDeg: state.rotateDeg,
+        mode: els.enhanceMode.value,
+        autoDeskew: els.chkDeskew.checked,
+      },
+      transfer: [transferBuf],
+    };
+  }
+
+  async function refreshPreview() {
+    if (!state.sourceImageData) return;
+    setBusy(true, "문서 보정 중...");
+    try {
+      const { payload, transfer } = buildWorkerPayload();
+      const data = await callWorker("preview", payload, transfer);
+      const previewUrl = rgbaBufferToJpegUrl(data.buffer, data.width, data.height);
+
+      state.processedPreviewUrl = previewUrl;
+      state.showingBeforeCompare = false;
+      els.btnToggleCompare.disabled = !state.sourcePreviewUrl;
+      els.btnToggleCompare.textContent = "보정 전 보기";
+
+      showPreviewImage(previewUrl, null);
+      updateStatsChips({
+        크기: `${data.width}×${data.height}`,
+        선명도: `${data.sharpness_before} → ${data.sharpness_after}`,
+        기울기보정: `${data.deskew_angle}°`,
+      });
+    } catch (err) {
+      showToast(`미리보기 오류: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runOcr() {
+    if (!state.sourceImageData) return;
+    setBusy(true, "OCR 모델 준비 및 인식 중...");
+    els.blockInspector.classList.add("hidden");
+
+    try {
+      const { payload, transfer } = buildWorkerPayload();
+      const data = await callWorker("ocr", payload, transfer);
+      const processedUrl = rgbaBufferToJpegUrl(data.buffer, data.width, data.height);
+
+      state.lastOcrResult = data;
+      state.processedPreviewUrl = processedUrl;
+      state.showingBeforeCompare = false;
+      els.btnToggleCompare.disabled = !state.sourcePreviewUrl;
+      els.btnToggleCompare.textContent = "보정 전 보기";
+
+      els.ocrTextOutput.value = data.text || "";
+      els.btnCopyText.disabled = !(data.text && data.text.length > 0);
+      els.btnDownloadTxt.disabled = !(data.text && data.text.length > 0);
+
+      showPreviewImage(processedUrl, data);
+      const s = data.stats;
+      updateStatsChips({
+        평균신뢰도: `${(s.avg_confidence * 100).toFixed(1)}%`,
+        처리시간: `${(s.elapsed_ms / 1000).toFixed(2)}s`,
+        인식줄수: `${s.line_count}줄 (${s.block_count}블록)`,
+        선명도: `${s.sharpness_before} → ${s.sharpness_after}`,
+        기울기보정: `${s.deskew_angle}°`,
+      });
+
+      if (!data.text) {
+        showToast("텍스트가 검출되지 않았습니다. 보정 모드를 변경하거나 영역을 다시 맞춰보세요.");
+      } else {
+        showToast("OCR 인식이 완료되었습니다.");
+      }
+    } catch (err) {
+      showToast(`OCR 오류: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function showPreviewImage(imageUrl, ocrData) {
+    els.previewEmpty.classList.add("hidden");
+    els.previewStage.classList.remove("hidden");
+    els.resultImage.onload = () => {
+      renderOverlayBoxes(ocrData);
+    };
+    els.resultImage.src = imageUrl;
+  }
+
+  function renderOverlayBoxes(ocrData) {
+    const svg = els.overlaySvg;
+    svg.innerHTML = "";
+    if (
+      !ocrData ||
+      !els.chkShowBoxes.checked ||
+      state.showingBeforeCompare ||
+      !ocrData.blocks ||
+      ocrData.blocks.length === 0
+    ) {
+      return;
+    }
+
+    const w = ocrData.stats.image_width;
+    const h = ocrData.stats.image_height;
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+    ocrData.blocks.forEach((blk) => {
+      const poly = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+      poly.setAttribute("points", blk.box.map(([x, y]) => `${x},${y}`).join(" "));
+      poly.classList.add("ocr-box-poly");
+      poly.addEventListener("mouseenter", () => inspectBlock(blk, poly));
+      poly.addEventListener("click", () => {
+        inspectBlock(blk, poly);
+        highlightTextInOutput(blk.text);
+      });
+      svg.appendChild(poly);
+    });
+  }
+
+  function inspectBlock(blk, activePoly) {
+    els.overlaySvg.querySelectorAll(".ocr-box-poly.active").forEach((el) => el.classList.remove("active"));
+    activePoly.classList.add("active");
+    els.blockInspector.textContent = `선택 블록: "${blk.text}" (신뢰도 ${(blk.confidence * 100).toFixed(1)}%)`;
+    els.blockInspector.classList.remove("hidden");
+  }
+
+  function highlightTextInOutput(snippet) {
+    const full = els.ocrTextOutput.value;
+    const idx = full.indexOf(snippet);
+    if (idx !== -1) {
+      els.ocrTextOutput.focus();
+      els.ocrTextOutput.setSelectionRange(idx, idx + snippet.length);
+    }
+  }
+
+  function updateStatsChips(entries) {
+    els.statsBar.innerHTML = "";
+    Object.entries(entries).forEach(([k, v]) => {
+      const span = document.createElement("span");
+      span.className = "stat-chip";
+      span.appendChild(document.createTextNode(`${k}: `));
+      const strong = document.createElement("strong");
+      strong.textContent = String(v);
+      span.appendChild(strong);
+      els.statsBar.appendChild(span);
+    });
+  }
+
+  // -------------------- Navigation & Events --------------------
+  function resetToInputMode(mode) {
+    state.inputMode = mode;
+    state.sourceImageData = null;
+    state.sourceImageEl = null;
+    state.lastOcrResult = null;
+    state.processedPreviewUrl = null;
+    state.sourcePreviewUrl = null;
+
+    els.editorView.classList.add("hidden");
+    els.btnRetake.classList.add("hidden");
+    els.previewStage.classList.add("hidden");
+    els.previewEmpty.classList.remove("hidden");
+    els.ocrTextOutput.value = "";
+    els.btnCopyText.disabled = true;
+    els.btnDownloadTxt.disabled = true;
+    els.btnToggleCompare.disabled = true;
+    els.blockInspector.classList.add("hidden");
+    updateStatsChips({ 상태: "대기 중" });
+
+    if (mode === "camera") {
+      els.tabCamera.classList.add("active");
+      els.tabUpload.classList.remove("active");
+      els.uploadView.classList.add("hidden");
+      els.cameraView.classList.remove("hidden");
+      startCamera(els.cameraSelect.value);
+    } else {
+      els.tabUpload.classList.add("active");
+      els.tabCamera.classList.remove("active");
+      stopCamera();
+      els.cameraView.classList.add("hidden");
+      els.uploadView.classList.remove("hidden");
+    }
+  }
+
+  els.tabCamera.addEventListener("click", () => resetToInputMode("camera"));
+  els.tabUpload.addEventListener("click", () => resetToInputMode("upload"));
+  els.btnRetake.addEventListener("click", () => resetToInputMode(state.inputMode));
+
+  els.cameraSelect.addEventListener("change", () => {
+    if (state.inputMode === "camera" && !state.sourceImageData) {
+      startCamera(els.cameraSelect.value);
+    }
+  });
+  els.chkMirror.addEventListener("change", () => {
+    els.videoPreview.classList.toggle("mirrored", els.chkMirror.checked);
+  });
+  els.btnRetryCamera.addEventListener("click", () => startCamera(els.cameraSelect.value));
+  els.btnCapture.addEventListener("click", captureSharpestBurstFrame);
+
+  els.btnBrowseFile.addEventListener("click", (e) => {
+    e.stopPropagation();
+    els.fileInput.click();
+  });
+  els.dropZone.addEventListener("click", () => els.fileInput.click());
+  els.fileInput.addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) loadDocumentBlob(f);
+    els.fileInput.value = "";
+  });
+  els.dropZone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    els.dropZone.classList.add("dragover");
+  });
+  els.dropZone.addEventListener("dragleave", () => els.dropZone.classList.remove("dragover"));
+  els.dropZone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    els.dropZone.classList.remove("dragover");
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) loadDocumentBlob(f);
+  });
+  window.addEventListener("paste", (e) => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (blob) {
+          state.inputMode = "upload";
+          els.tabUpload.classList.add("active");
+          els.tabCamera.classList.remove("active");
+          loadDocumentBlob(blob);
+          break;
+        }
+      }
+    }
+  });
+
+  els.cornerCanvas.addEventListener("mousedown", onCanvasPointerDown);
+  window.addEventListener("mousemove", onCanvasPointerMove);
+  window.addEventListener("mouseup", onCanvasPointerUp);
+  els.cornerCanvas.addEventListener("touchstart", onCanvasPointerDown, { passive: false });
+  window.addEventListener("touchmove", onCanvasPointerMove, { passive: false });
+  window.addEventListener("touchend", onCanvasPointerUp);
+
+  els.btnAutoCorners.addEventListener("click", async () => {
+    if (!state.sourceImageData) return;
+    const transferBuf = state.sourceImageData.buffer.slice(0);
+    const data = await callWorker(
+      "detect-corners",
+      {
+        buffer: transferBuf,
+        width: state.sourceImageData.width,
+        height: state.sourceImageData.height,
+      },
+      [transferBuf]
+    );
+    state.corners = data.corners;
+    drawCornerCanvas();
+    showToast(data.detected ? "문서 모서리를 다시 탐색했습니다." : "뚜렷한 사각 문서 윤곽을 찾지 못해 전체 영역을 선택했습니다.");
+  });
+
+  els.btnFullCorners.addEventListener("click", () => {
+    state.corners = [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ];
+    drawCornerCanvas();
+  });
+
+  els.btnRotateLeft.addEventListener("click", () => {
+    state.rotateDeg = (state.rotateDeg + 270) % 360;
+    refreshPreview();
+  });
+  els.btnRotateRight.addEventListener("click", () => {
+    state.rotateDeg = (state.rotateDeg + 90) % 360;
+    refreshPreview();
+  });
+  els.enhanceMode.addEventListener("change", refreshPreview);
+  els.chkDeskew.addEventListener("change", refreshPreview);
+  els.btnPreview.addEventListener("click", refreshPreview);
+  els.btnRunOcr.addEventListener("click", runOcr);
+
+  els.chkShowBoxes.addEventListener("change", () => renderOverlayBoxes(state.lastOcrResult));
+  els.btnToggleCompare.addEventListener("click", () => {
+    if (!state.processedPreviewUrl || !state.sourcePreviewUrl) return;
+    state.showingBeforeCompare = !state.showingBeforeCompare;
+    if (state.showingBeforeCompare) {
+      els.btnToggleCompare.textContent = "보정 후 보기";
+      showPreviewImage(state.sourcePreviewUrl, null);
+    } else {
+      els.btnToggleCompare.textContent = "보정 전 보기";
+      showPreviewImage(state.processedPreviewUrl, state.lastOcrResult);
+    }
+  });
+
+  els.btnCopyText.addEventListener("click", async () => {
+    if (!els.ocrTextOutput.value) return;
+    await navigator.clipboard.writeText(els.ocrTextOutput.value);
+    showToast("텍스트를 클립보드에 복사했습니다.");
+  });
+
+  els.btnDownloadTxt.addEventListener("click", () => {
+    if (!els.ocrTextOutput.value) return;
+    const blob = new Blob([els.ocrTextOutput.value], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ocr_result_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  warmupEngine();
+  startCamera();
+})();

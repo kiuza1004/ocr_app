@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>스마트 문서 OCR 웹앱</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%233b82f6'/><text x='50%' y='55%' text-anchor='middle' dominant-baseline='middle' fill='white' font-family='sans-serif' font-weight='bold' font-size='24'>OCR</text></svg>" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="logo-badge">OCR</div>
+      <div>
+        <h1>스마트 문서 OCR</h1>
+        <p class="subtitle">카메라 문서 보정 · 브라우저 내 무료 한국어/영문 고정밀 인식</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="healthBadge" class="status-pill loading">OCR 엔진 준비 중...</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Input & Document Crop/Prep -->
+    <section class="panel input-panel">
+      <div class="panel-header">
+        <div class="mode-tabs" role="tablist">
+          <button id="tabCamera" class="tab-btn active" type="button" role="tab" aria-selected="true">
+            카메라 촬영
+          </button>
+          <button id="tabUpload" class="tab-btn" type="button" role="tab" aria-selected="false">
+            이미지 업로드 / 붙여넣기
+          </button>
+        </div>
+        <button id="btnRetake" class="btn btn-ghost btn-sm hidden" type="button">새로 입력</button>
+      </div>
+
+      <!-- Camera View -->
+      <div id="cameraView" class="capture-stage">
+        <div class="camera-toolbar">
+          <select id="cameraSelect" class="select-input" aria-label="카메라 선택">
+            <option value="">카메라 검색 중...</option>
+          </select>
+          <label class="checkbox-inline" title="좌우가 반전되어 보이는 웹캠인 경우 체크하세요">
+            <input id="chkMirror" type="checkbox" />
+            좌우 반전
+          </label>
+          <span id="camResBadge" class="meta-badge">-- × --</span>
+        </div>
+
+        <div class="video-wrapper">
+          <video id="videoPreview" autoplay playsinline muted></video>
+          <div class="guide-overlay">
+            <div class="guide-box">
+              <span class="guide-hint">문서를 사각형 가이드 안에 맞추고 흔들리지 않게 유지하세요</span>
+            </div>
+          </div>
+          <div id="cameraPlaceholder" class="camera-placeholder hidden">
+            <p id="cameraErrorText">카메라를 시작하는 중입니다...</p>
+            <button id="btnRetryCamera" class="btn btn-secondary" type="button">카메라 다시 연결</button>
+          </div>
+        </div>
+
+        <div class="camera-footer">
+          <div class="focus-meter">
+            <span class="focus-label">초점 선명도</span>
+            <div class="focus-bar-track">
+              <div id="focusBarFill" class="focus-bar-fill"></div>
+            </div>
+            <span id="focusStatusText" class="focus-status">측정 중</span>
+          </div>
+          <button id="btnCapture" class="btn btn-primary btn-lg" type="button" disabled>
+            선명한 프레임 촬영
+          </button>
+        </div>
+      </div>
+
+      <!-- Upload / Dropzone View -->
+      <div id="uploadView" class="upload-stage hidden">
+        <div id="dropZone" class="drop-zone" tabindex="0">
+          <div class="drop-icon">📄</div>
+          <p class="drop-title">여기에 문서 이미지를 끌어다 놓거나 클릭하세요</p>
+          <p class="drop-sub">JPG, PNG, WEBP, BMP 지원 · 화면 어디서나 <strong>Ctrl + V</strong> 붙여넣기 가능</p>
+          <input id="fileInput" type="file" accept="image/*" class="hidden" />
+          <button id="btnBrowseFile" class="btn btn-secondary" type="button">파일 선택</button>
+        </div>
+      </div>
+
+      <!-- Corner Adjustment & Preprocessing Controls -->
+      <div id="editorView" class="editor-stage hidden">
+        <div class="editor-toolbar">
+          <span class="editor-tip">모서리 4점을 드래그해 문서 영역을 맞추세요</span>
+          <div class="editor-actions-mini">
+            <button id="btnAutoCorners" class="btn btn-ghost btn-xs" type="button">자동 모서리</button>
+            <button id="btnFullCorners" class="btn btn-ghost btn-xs" type="button">전체 영역</button>
+          </div>
+        </div>
+
+        <div class="canvas-wrapper">
+          <canvas id="cornerCanvas"></canvas>
+        </div>
+
+        <div class="prep-controls">
+          <div class="control-row">
+            <div class="control-group">
+              <span class="control-label">보정 모드</span>
+              <select id="enhanceMode" class="select-input">
+                <option value="auto_scan" selected>문서 스캔 (그림자 제거·추천)</option>
+                <option value="bw_scan">고대비 흑백 (영수증·흐린 문서)</option>
+                <option value="color_clear">선명한 컬러</option>
+                <option value="original">원본 그대로</option>
+              </select>
+            </div>
+
+            <div class="control-group">
+              <span class="control-label">회전</span>
+              <div class="btn-group">
+                <button id="btnRotateLeft" class="btn btn-secondary btn-sm" type="button">↺ 90°</button>
+                <button id="btnRotateRight" class="btn btn-secondary btn-sm" type="button">↻ 90°</button>
+              </div>
+            </div>
+
+            <label class="checkbox-inline">
+              <input id="chkDeskew" type="checkbox" checked />
+              기울기 자동 보정
+            </label>
+          </div>
+
+          <div class="action-row">
+            <button id="btnPreview" class="btn btn-secondary" type="button">보정 미리보기</button>
+            <button id="btnRunOcr" class="btn btn-primary btn-lg" type="button">OCR 텍스트 인식 실행</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Preprocessed Preview + Bounding Box Overlay + Recognized Text -->
+    <section class="panel result-panel">
+      <div class="panel-header">
+        <h2>인식 결과</h2>
+        <div class="result-toggles">
+          <label class="checkbox-inline">
+            <input id="chkShowBoxes" type="checkbox" checked />
+            인식 영역 표시
+          </label>
+          <button id="btnToggleCompare" class="btn btn-ghost btn-sm" type="button" disabled>
+            보정 전/후 비교
+          </button>
+        </div>
+      </div>
+
+      <div class="stats-bar" id="statsBar">
+        <span class="stat-chip">상태: <strong>대기 중</strong></span>
+      </div>
+
+      <div class="result-split">
+        <div class="preview-pane">
+          <div id="previewEmpty" class="preview-empty">
+            문서를 촬영하거나 업로드하면 보정된 문서와 텍스트 인식 박스가 여기에 표시됩니다.
+          </div>
+          <div id="previewStage" class="preview-stage hidden">
+            <img id="resultImage" alt="보정된 문서 이미지" />
+            <svg id="overlaySvg" class="overlay-svg"></svg>
+          </div>
+        </div>
+
+        <div class="text-pane">
+          <div class="text-pane-header">
+            <span class="control-label">추출된 텍스트 (편집 가능)</span>
+            <div class="btn-group">
+              <button id="btnCopyText" class="btn btn-secondary btn-sm" type="button" disabled>전체 복사</button>
+              <button id="btnDownloadTxt" class="btn btn-secondary btn-sm" type="button" disabled>TXT 저장</button>
+            </div>
+          </div>
+          <textarea
+            id="ocrTextOutput"
+            class="ocr-textarea"
+            placeholder="OCR 실행 결과가 여기에 표시됩니다..."
+            spellcheck="false"
+          ></textarea>
+          <div id="blockInspector" class="block-inspector hidden"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="./app.js"></script>
+</body>
+</html>
