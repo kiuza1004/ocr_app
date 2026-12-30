@@ -1,5 +1,11 @@
 # 변경 이력 (Changelog)
 
+## v1.2.0 (2026-12-30)
+### 추가됨
+- **OCR 인식 결과 무료 다국어 번역 기능** 추가 (`자동 감지` 및 한국어·영어·일본어·중국어(간체/번체)·베트남어·스페인어·프랑스어·독일어 9개 언어 지원)
+- 번역 대상 언어 선택, 원본/대상 언어 맞바꾸기(`⇄`), OCR 완료 시 **`자동 번역`** 옵션, 번역 결과 편집·복사·TXT 저장 제공
+- 백엔드 번역 서비스 모듈([app/core/translator.py](app/core/translator.py)) 및 `POST /api/translate` API 추가 (Google 무료 엔드포인트 우선 + MyMemory 자동 폴백)
+
 ## v1.1.0 (2026-12-30)
 ### 추가됨
 - GitHub Pages(`https://kiuza1004.github.io/ocr_app/`) 단독 실행용 정적 브라우저 OCR 웹앱(`docs/`) 추가

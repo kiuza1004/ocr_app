@@ -1,6 +1,6 @@
 # 스마트 문서 OCR 웹앱 (Smart Document OCR Web App)
 
-> 현재 버전: **v1.1.0** (2026-12-30) · [사용설명서](USER_GUIDE.md) · [변경 이력](CHANGELOG.md)
+> 현재 버전: **v1.2.0** (2026-12-30) · [사용설명서](USER_GUIDE.md) · [변경 이력](CHANGELOG.md)
 
 카메라로 촬영하거나 업로드한 한국어/영문 문서를 전처리로 또렷하게 보정한 뒤, 무료 로컬 ONNX 기반 **PP-OCRv5 한국어 엔진**으로 정확하게 텍스트를 추출하는 OCR 웹 애플리케이션입니다.
 
@@ -23,6 +23,7 @@
   - 웹 버전(`docs/`): `onnxruntime-web@1.19.2` WASM + 순수 JS `ImgOps` Web Worker로 서버 없이 브라우저에서 직접 추론
   - 데스크톱 버전(`app/`, `OCR_App.exe`): FastAPI + OpenCV + RapidOCR(ONNXRuntime) 로컬 서버 구동
   - 바운딩 박스 SVG 오버레이, 신뢰도 확인, 전체 복사 및 TXT 저장 지원
+  - **다국어 무료 번역**: 인식 결과를 한국어·영어·일본어·중국어 등 9개 언어로 즉시 번역 (`자동 감지`, `자동 번역`, `번역 복사`, `TXT 저장`)
 
 ---
 

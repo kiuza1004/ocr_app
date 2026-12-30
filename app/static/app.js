@@ -71,8 +71,42 @@
     btnCopyText: document.getElementById("btnCopyText"),
     btnDownloadTxt: document.getElementById("btnDownloadTxt"),
     blockInspector: document.getElementById("blockInspector"),
+    srcLangSelect: document.getElementById("srcLangSelect"),
+    btnSwapLangs: document.getElementById("btnSwapLangs"),
+    targetLangSelect: document.getElementById("targetLangSelect"),
+    chkAutoTranslate: document.getElementById("chkAutoTranslate"),
+    btnTranslate: document.getElementById("btnTranslate"),
+    translationResultBox: document.getElementById("translationResultBox"),
+    transMetaBadge: document.getElementById("transMetaBadge"),
+    translatedTextOutput: document.getElementById("translatedTextOutput"),
+    btnCopyTrans: document.getElementById("btnCopyTrans"),
+    btnDownloadTrans: document.getElementById("btnDownloadTrans"),
     toast: document.getElementById("toast"),
   };
+
+  const LANG_LABELS = {
+    auto: "자동 감지",
+    ko: "한국어",
+    en: "영어",
+    ja: "일본어",
+    "zh-CN": "중국어(간체)",
+    "zh-TW": "중국어(번체)",
+    vi: "베트남어",
+    es: "스페인어",
+    fr: "프랑스어",
+    de: "독일어",
+  };
+
+  function syncTextActionButtons() {
+    const hasOcrText = els.ocrTextOutput.value.trim().length > 0;
+    els.btnCopyText.disabled = !hasOcrText;
+    els.btnDownloadTxt.disabled = !hasOcrText;
+    els.btnTranslate.disabled = !hasOcrText || state.translating;
+
+    const hasTrans = els.translatedTextOutput.value.trim().length > 0;
+    els.btnCopyTrans.disabled = !hasTrans;
+    els.btnDownloadTrans.disabled = !hasTrans;
+  }
 
   let toastTimeout = null;
   function showToast(msg, durationMs = 2600) {
@@ -570,8 +604,7 @@
       els.btnToggleCompare.textContent = "보정 전 보기";
 
       els.ocrTextOutput.value = data.text || "";
-      els.btnCopyText.disabled = !(data.text && data.text.length > 0);
-      els.btnDownloadTxt.disabled = !(data.text && data.text.length > 0);
+      syncTextActionButtons();
 
       showPreviewImage(data.processed_image, data);
       const s = data.stats;
@@ -585,6 +618,8 @@
 
       if (!data.text) {
         showToast("텍스트가 검출되지 않았습니다. 보정 모드를 변경하거나 영역을 다시 맞춰보세요.");
+      } else if (els.chkAutoTranslate.checked) {
+        await runTranslation();
       } else {
         showToast("OCR 인식이 완료되었습니다.");
       }
@@ -680,8 +715,10 @@
     els.previewStage.classList.add("hidden");
     els.previewEmpty.classList.remove("hidden");
     els.ocrTextOutput.value = "";
-    els.btnCopyText.disabled = true;
-    els.btnDownloadTxt.disabled = true;
+    els.translatedTextOutput.value = "";
+    els.translationResultBox.classList.add("hidden");
+    els.transMetaBadge.textContent = "";
+    syncTextActionButtons();
     els.btnToggleCompare.disabled = true;
     els.blockInspector.classList.add("hidden");
     updateStatsChips({ 상태: "대기 중" });
@@ -840,6 +877,74 @@
     const a = document.createElement("a");
     a.href = url;
     a.download = `ocr_result_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  // -------------------- Free Translation (Backend API) --------------------
+  async function runTranslation() {
+    const text = els.ocrTextOutput.value;
+    if (!text.trim() || state.translating) return;
+
+    const srcLang = els.srcLangSelect.value;
+    const targetLang = els.targetLangSelect.value;
+
+    state.translating = true;
+    els.btnTranslate.textContent = "번역 중...";
+    syncTextActionButtons();
+
+    try {
+      const res = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, source_lang: srcLang, target_lang: targetLang }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "번역 실패");
+
+      els.translationResultBox.classList.remove("hidden");
+      els.translatedTextOutput.value = data.translated_text || "";
+      const srcLabel = LANG_LABELS[data.detected_source] || data.detected_source;
+      const dstLabel = LANG_LABELS[targetLang] || targetLang;
+      els.transMetaBadge.textContent = `${srcLabel} → ${dstLabel}`;
+      showToast("번역이 완료되었습니다.");
+    } catch (err) {
+      showToast(`번역 오류: ${err.message}`);
+    } finally {
+      state.translating = false;
+      els.btnTranslate.textContent = "번역 실행";
+      syncTextActionButtons();
+    }
+  }
+
+  els.ocrTextOutput.addEventListener("input", syncTextActionButtons);
+  els.translatedTextOutput.addEventListener("input", syncTextActionButtons);
+  els.btnTranslate.addEventListener("click", runTranslation);
+  els.btnSwapLangs.addEventListener("click", () => {
+    const src = els.srcLangSelect.value;
+    const dst = els.targetLangSelect.value;
+    if (src === "auto") {
+      els.srcLangSelect.value = dst;
+      els.targetLangSelect.value = dst === "ko" ? "en" : "ko";
+    } else {
+      els.srcLangSelect.value = dst;
+      els.targetLangSelect.value = src;
+    }
+  });
+
+  els.btnCopyTrans.addEventListener("click", async () => {
+    if (!els.translatedTextOutput.value) return;
+    await navigator.clipboard.writeText(els.translatedTextOutput.value);
+    showToast("번역 결과를 클립보드에 복사했습니다.");
+  });
+
+  els.btnDownloadTrans.addEventListener("click", () => {
+    if (!els.translatedTextOutput.value) return;
+    const blob = new Blob([els.translatedTextOutput.value], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ocr_translated_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
     a.click();
     URL.revokeObjectURL(url);
   });

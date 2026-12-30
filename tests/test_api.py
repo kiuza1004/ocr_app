@@ -23,7 +23,7 @@ def test_web_ui_and_health_endpoints() -> None:
         assert health_res.status_code == 200
         data = health_res.json()
         assert data["status"] == "ok"
-        assert data["version"] == "1.1.0"
+        assert data["version"] == "1.2.0"
         assert data["models_ready"] is True
 
 
@@ -100,3 +100,15 @@ def test_invalid_inputs_return_clear_400_errors() -> None:
             data={"corners_json": "[[0,0],[1,1]]"},
         )
         assert bad_corners.status_code == 400
+
+        bad_translate = client.post(
+            "/api/translate",
+            json={"text": "   ", "source_lang": "auto", "target_lang": "en"},
+        )
+        assert bad_translate.status_code == 400
+
+        bad_lang = client.post(
+            "/api/translate",
+            json={"text": "안녕하세요", "source_lang": "auto", "target_lang": "invalid"},
+        )
+        assert bad_lang.status_code == 400

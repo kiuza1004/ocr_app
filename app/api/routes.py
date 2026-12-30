@@ -6,6 +6,7 @@ import json
 from typing import List, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel
 
 from app import BUILD_DATE, __version__
 from app.core.ocr_engine import get_ocr_engine
@@ -18,6 +19,7 @@ from app.core.preprocess import (
     encode_image_base64,
     preprocess_pipeline,
 )
+from app.core.translator import TranslationError, translate_text
 
 router = APIRouter(prefix="/api", tags=["ocr"])
 
@@ -174,3 +176,24 @@ async def run_ocr_endpoint(
         "stats": stats,
         "processed_image": processed_url,
     }
+
+
+class TranslateRequest(BaseModel):
+    text: str
+    source_lang: str = "auto"
+    target_lang: str = "en"
+
+
+@router.post("/translate")
+def translate_endpoint(body: TranslateRequest) -> dict:
+    """Translate recognized OCR text using zero-cost public translation providers."""
+    try:
+        return translate_text(
+            text=body.text,
+            source_lang=body.source_lang,
+            target_lang=body.target_lang,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TranslationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
