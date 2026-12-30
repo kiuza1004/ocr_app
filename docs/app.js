@@ -870,6 +870,7 @@
       state.inputMode === "camera" &&
       !state.sourceImageData &&
       !els.btnCapture.disabled &&
+      infoModal.classList.contains("hidden") &&
       document.activeElement &&
       !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(document.activeElement.tagName)
     ) {
@@ -991,6 +992,43 @@
     a.download = `ocr_result_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
     a.click();
     URL.revokeObjectURL(url);
+  });
+
+  // Version & Guide Modal
+  const infoModal = document.getElementById("infoModal");
+  const btnVersionInfo = document.getElementById("btnVersionInfo");
+  const btnUserGuide = document.getElementById("btnUserGuide");
+  const btnCloseModal = document.getElementById("btnCloseModal");
+  const modalTabGuide = document.getElementById("modalTabGuide");
+  const modalTabVersion = document.getElementById("modalTabVersion");
+  const modalGuideBody = document.getElementById("modalGuideBody");
+  const modalVersionBody = document.getElementById("modalVersionBody");
+
+  function openInfoModal(tab = "guide") {
+    const isGuide = tab === "guide";
+    modalTabGuide.classList.toggle("active", isGuide);
+    modalTabVersion.classList.toggle("active", !isGuide);
+    modalGuideBody.classList.toggle("hidden", !isGuide);
+    modalVersionBody.classList.toggle("hidden", isGuide);
+    infoModal.classList.remove("hidden");
+  }
+
+  function closeInfoModal() {
+    infoModal.classList.add("hidden");
+  }
+
+  btnUserGuide.addEventListener("click", () => openInfoModal("guide"));
+  btnVersionInfo.addEventListener("click", () => openInfoModal("version"));
+  btnCloseModal.addEventListener("click", closeInfoModal);
+  modalTabGuide.addEventListener("click", () => openInfoModal("guide"));
+  modalTabVersion.addEventListener("click", () => openInfoModal("version"));
+  infoModal.addEventListener("click", (e) => {
+    if (e.target === infoModal) closeInfoModal();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !infoModal.classList.contains("hidden")) {
+      closeInfoModal();
+    }
   });
 
   warmupEngine();

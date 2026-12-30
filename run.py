@@ -13,6 +13,7 @@ import webbrowser
 
 import uvicorn
 
+from app import __version__
 from app.main import app
 
 
@@ -57,7 +58,7 @@ def main() -> None:
     url = f"http://{args.host}:{port}"
 
     print("=" * 56)
-    print("  스마트 문서 OCR 웹앱을 시작합니다.")
+    print(f"  스마트 문서 OCR 웹앱 v{__version__}을 시작합니다.")
     print(f"  접속 주소: {url}")
     print("  종료하려면 이 창에서 Ctrl+C 를 누르거나 창을 닫으세요.")
     print("=" * 56)

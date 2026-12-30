@@ -7,6 +7,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
+from app import BUILD_DATE, __version__
 from app.core.ocr_engine import get_ocr_engine
 from app.core.paths import get_models_dir
 from app.core.preprocess import (
@@ -69,6 +70,8 @@ def health_check() -> dict:
     models_ready = all((models_dir / name).exists() for name in required)
     return {
         "status": "ok" if models_ready else "degraded",
+        "version": __version__,
+        "build_date": BUILD_DATE,
         "engine": "RapidOCR PP-OCRv5 Korean (ONNX)",
         "models_ready": models_ready,
     }

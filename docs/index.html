@@ -17,6 +17,8 @@
       </div>
     </div>
     <div class="topbar-right">
+      <button id="btnVersionInfo" class="btn btn-ghost btn-sm" type="button" title="버전 및 엔진 정보">v1.1.0</button>
+      <button id="btnUserGuide" class="btn btn-secondary btn-sm" type="button">사용설명서</button>
       <span id="healthBadge" class="status-pill loading">OCR 엔진 준비 중...</span>
     </div>
   </header>
@@ -184,6 +186,73 @@
       </div>
     </section>
   </main>
+
+  <!-- Version Info & User Guide Modal -->
+  <div id="infoModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="infoModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div class="mode-tabs" role="tablist">
+          <button id="modalTabGuide" class="tab-btn active" type="button">사용설명서</button>
+          <button id="modalTabVersion" class="tab-btn" type="button">버전 정보</button>
+        </div>
+        <button id="btnCloseModal" class="btn btn-ghost btn-sm" type="button" aria-label="닫기">✕ 닫기</button>
+      </div>
+
+      <div id="modalGuideBody" class="modal-body">
+        <h3 id="infoModalTitle">스마트 문서 OCR 사용설명서</h3>
+        <div class="guide-section">
+          <h4>1. 카메라로 문서 촬영하기</h4>
+          <ul>
+            <li>상단 <strong>카메라 촬영</strong> 탭에서 카메라 권한을 허용합니다. 글자가 좌우로 뒤집혀 보이면 <strong>좌우 반전</strong>을 켜세요.</li>
+            <li>문서를 파란색 가이드 박스 안에 맞추고, 하단 <strong>초점 선명도</strong> 게이지가 녹색(<strong>초점 선명</strong>)일 때 <strong>촬영 (Space)</strong> 버튼을 누르거나 <strong>Space</strong> 키를 누릅니다.</li>
+            <li>촬영 시 자동으로 연속 프레임을 비교해 가장 선명한 프레임을 선택합니다.</li>
+          </ul>
+        </div>
+        <div class="guide-section">
+          <h4>2. 파일 업로드 및 붙여넣기</h4>
+          <ul>
+            <li><strong>이미지 업로드 / 붙여넣기</strong> 탭에서 이미지(JPG, PNG, WEBP, BMP)를 끌어다 놓거나 파일을 선택하세요.</li>
+            <li>화면 어느 곳에서나 스크린샷 이미지를 복사한 뒤 <strong>Ctrl + V</strong>로 바로 불러올 수 있습니다.</li>
+          </ul>
+        </div>
+        <div class="guide-section">
+          <h4>3. 문서 보정 및 OCR 실행</h4>
+          <ul>
+            <li>파란색 모서리 점 4개를 드래그해 비스듬히 찍힌 문서 영역을 직사각형으로 펼 수 있습니다.</li>
+            <li><strong>보정 모드</strong>: 일반 촬영은 <em>문서 스캔(그림자 제거·추천)</em>, 흐린 영수증은 <em>고대비 흑백</em>, 컬러 인쇄물은 <em>선명한 컬러</em>, 깨끗한 화면 캡처는 <em>원본 그대로</em>를 선택하세요.</li>
+            <li>옆으로 누운 문서는 <strong>↺ 90° / ↻ 90°</strong> 버튼으로 바로 세운 뒤 <strong>OCR 텍스트 인식 실행</strong>을 누르세요.</li>
+          </ul>
+        </div>
+        <div class="guide-section">
+          <h4>4. 결과 확인 및 인식률 높이는 팁</h4>
+          <ul>
+            <li>보정 이미지 위 파란 박스를 클릭하면 해당 줄의 텍스트 위치와 신뢰도(%)가 표시됩니다.</li>
+            <li><strong>보정 전 보기</strong>로 원본과 차이를 비교할 수 있으며, <strong>전체 복사</strong> 또는 <strong>TXT 저장</strong>으로 결과를 내보냅니다.</li>
+            <li>문서가 화면의 60~80% 이상을 채우도록 가까이에서 빛 반사 없이 촬영하면 한글·영문·숫자 인식률이 가장 높습니다.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div id="modalVersionBody" class="modal-body hidden">
+        <h3>버전 및 엔진 정보</h3>
+        <div class="version-grid">
+          <div class="version-item"><span>현재 버전</span><strong id="verNumberText">v1.1.0</strong></div>
+          <div class="version-item"><span>빌드 일자</span><strong id="verDateText">2026-12-30</strong></div>
+          <div class="version-item"><span>실행 모드</span><strong>브라우저 로컬 WASM (GitHub Pages)</strong></div>
+          <div class="version-item"><span>OCR 엔진</span><strong>PP-OCRv5 Mobile Det + Korean v5 Rec</strong></div>
+          <div class="version-item"><span>추론 런타임</span><strong>onnxruntime-web 1.19.2 (단일 스레드 SIMD)</strong></div>
+          <div class="version-item"><span>비용 정책</span><strong>100% 무료 로컬 실행 (외부 API 없음)</strong></div>
+        </div>
+        <div class="guide-section">
+          <h4>주요 변경 이력</h4>
+          <ul>
+            <li><strong>v1.1.0 (2026-12-30)</strong>: 브라우저 OCR 속도 약 4배 개선, 셔터·실행 버튼 뷰포트 고정 및 Space 단축키 추가, 연속 촬영 멈춤/WASM 메모리 누수 해결, 사용설명서·버전 정보 추가</li>
+            <li><strong>v1.0.0 (2026-12-29)</strong>: 로컬 FastAPI + OpenCV 문서 보정 + RapidOCR PP-OCRv5 한국어 엔진 및 Windows 단일 실행파일(OCR_App.exe) 최초 출시</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast hidden"></div>
   <script src="./app.js"></script>

@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import __version__
 from app.api.routes import router as ocr_router
 from app.core.ocr_engine import get_ocr_engine
 from app.core.paths import get_static_dir
@@ -25,7 +26,7 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title="스마트 문서 OCR 웹앱",
         description="카메라 촬영 및 문서 이미지 보정 기반 고정밀 한국어/영문 OCR 웹 애플리케이션",
-        version="1.0.0",
+        version=__version__,
         lifespan=lifespan,
     )
     application.include_router(ocr_router)
