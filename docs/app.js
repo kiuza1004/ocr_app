@@ -29,6 +29,9 @@
   };
 
   const els = {
+    workspace: document.getElementById("workspace"),
+    textPane: document.getElementById("textPane"),
+    btnRestoreLayout: document.getElementById("btnRestoreLayout"),
     healthBadge: document.getElementById("healthBadge"),
     tabCamera: document.getElementById("tabCamera"),
     tabUpload: document.getElementById("tabUpload"),
@@ -697,8 +700,25 @@
     };
   }
 
+  function enterTranslationFocusMode() {
+    els.workspace.classList.add("translation-focus");
+    els.btnRestoreLayout.classList.remove("hidden");
+    requestAnimationFrame(() => {
+      els.textPane.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  function exitTranslationFocusMode(scrollTop = false) {
+    els.workspace.classList.remove("translation-focus");
+    els.btnRestoreLayout.classList.add("hidden");
+    if (scrollTop) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }
+
   async function refreshPreview(expectedToken = state.docToken) {
     if (!state.sourceImageData) return;
+    exitTranslationFocusMode(false);
     setBusy(true, "문서 보정 중...");
     try {
       const { payload, transfer } = buildWorkerPayload();
@@ -731,6 +751,7 @@
   async function runOcr() {
     if (!state.sourceImageData || state.busy) return;
     const expectedToken = state.docToken;
+    exitTranslationFocusMode(true);
     setBusy(true, "OCR 모델 준비 및 인식 중...");
     els.blockInspector.classList.add("hidden");
 
@@ -855,6 +876,7 @@
     state.lastOcrResult = null;
     state.processedPreviewUrl = null;
     state.sourcePreviewUrl = null;
+    exitTranslationFocusMode(true);
     setBusy(false);
 
     els.editorView.classList.add("hidden");
@@ -1132,6 +1154,7 @@
       els.translatedTextOutput.value = text;
       els.transMetaBadge.textContent = `${LANG_LABELS[srcLang] || srcLang} → ${LANG_LABELS[targetLang] || targetLang}`;
       syncTextActionButtons();
+      enterTranslationFocusMode();
       showToast("원본 언어와 번역 언어가 같습니다.");
       return;
     }
@@ -1153,6 +1176,7 @@
       const srcLabel = LANG_LABELS[result.detectedSource] || result.detectedSource;
       const dstLabel = LANG_LABELS[targetLang] || targetLang;
       els.transMetaBadge.textContent = `${srcLabel} → ${dstLabel}`;
+      enterTranslationFocusMode();
       showToast("번역이 완료되었습니다.");
     } catch (err) {
       showToast(`번역 실패: 인터넷 연결을 확인하세요 (${err.message})`);
@@ -1165,6 +1189,7 @@
 
   els.ocrTextOutput.addEventListener("input", syncTextActionButtons);
   els.translatedTextOutput.addEventListener("input", syncTextActionButtons);
+  els.btnRestoreLayout.addEventListener("click", () => exitTranslationFocusMode(true));
   els.btnTranslate.addEventListener("click", runTranslation);
   els.btnSwapLangs.addEventListener("click", () => {
     const src = els.srcLangSelect.value;

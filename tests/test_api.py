@@ -23,7 +23,7 @@ def test_web_ui_and_health_endpoints() -> None:
         assert health_res.status_code == 200
         data = health_res.json()
         assert data["status"] == "ok"
-        assert data["version"] == "1.2.0"
+        assert data["version"] == "1.2.1"
         assert data["models_ready"] is True
 
 

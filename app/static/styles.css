@@ -780,6 +780,35 @@ body {
   color: #f1f5f9;
 }
 
+.workspace.translation-focus {
+  grid-template-columns: 1fr;
+}
+
+.workspace.translation-focus .result-split {
+  grid-template-rows: auto auto;
+}
+
+.workspace.translation-focus .text-pane {
+  height: calc(100dvh - 28px);
+  min-height: 460px;
+  scroll-margin-top: 12px;
+  padding-top: 4px;
+}
+
+.workspace.translation-focus .ocr-textarea {
+  min-height: 150px;
+}
+
+.workspace.translation-focus .translation-box {
+  flex: 1;
+  min-height: 0;
+}
+
+.workspace.translation-focus .translated-textarea {
+  flex: 1;
+  min-height: 150px;
+}
+
 @media (max-width: 1080px) {
   .workspace {
     grid-template-columns: 1fr;

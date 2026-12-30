@@ -26,6 +26,9 @@
   };
 
   const els = {
+    workspace: document.getElementById("workspace"),
+    textPane: document.getElementById("textPane"),
+    btnRestoreLayout: document.getElementById("btnRestoreLayout"),
     healthBadge: document.getElementById("healthBadge"),
     tabCamera: document.getElementById("tabCamera"),
     tabUpload: document.getElementById("tabUpload"),
@@ -561,8 +564,25 @@
     return fd;
   }
 
+  function enterTranslationFocusMode() {
+    els.workspace.classList.add("translation-focus");
+    els.btnRestoreLayout.classList.remove("hidden");
+    requestAnimationFrame(() => {
+      els.textPane.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  function exitTranslationFocusMode(scrollTop = false) {
+    els.workspace.classList.remove("translation-focus");
+    els.btnRestoreLayout.classList.add("hidden");
+    if (scrollTop) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }
+
   async function refreshPreview() {
     if (!state.currentBlob) return;
+    exitTranslationFocusMode(false);
     setBusy(true, "문서 보정 중...");
     try {
       const res = await fetch("/api/preview", { method: "POST", body: buildPrepFormData() });
@@ -589,6 +609,7 @@
 
   async function runOcr() {
     if (!state.currentBlob) return;
+    exitTranslationFocusMode(true);
     setBusy(true, "OCR 인식 중...");
     els.blockInspector.classList.add("hidden");
 
@@ -708,6 +729,7 @@
     state.lastOcrResult = null;
     state.processedPreviewUrl = null;
     state.sourcePreviewUrl = null;
+    exitTranslationFocusMode(true);
     setBusy(false);
 
     els.editorView.classList.add("hidden");
@@ -907,6 +929,7 @@
       const srcLabel = LANG_LABELS[data.detected_source] || data.detected_source;
       const dstLabel = LANG_LABELS[targetLang] || targetLang;
       els.transMetaBadge.textContent = `${srcLabel} → ${dstLabel}`;
+      enterTranslationFocusMode();
       showToast("번역이 완료되었습니다.");
     } catch (err) {
       showToast(`번역 오류: ${err.message}`);
@@ -919,6 +942,7 @@
 
   els.ocrTextOutput.addEventListener("input", syncTextActionButtons);
   els.translatedTextOutput.addEventListener("input", syncTextActionButtons);
+  els.btnRestoreLayout.addEventListener("click", () => exitTranslationFocusMode(true));
   els.btnTranslate.addEventListener("click", runTranslation);
   els.btnSwapLangs.addEventListener("click", () => {
     const src = els.srcLangSelect.value;
