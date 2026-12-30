@@ -1,47 +1,99 @@
-/* Web Worker for pure-JS document preprocessing & ONNX Runtime Web PP-OCRv5 Korean inference */
+/* Web Worker for pure-JS document preprocessing & ONNX Runtime Web PP-OCR multilingual inference */
 /* global importScripts, ort, ImgOps */
 "use strict";
 
 importScripts("./img_ops.js", "./vendor/ort/ort.wasm.min.js");
 
 const OCR_BORDER_PADDING = 24;
-let enginePromise = null;
 
-async function ensureOcrEngine() {
-  if (enginePromise) return enginePromise;
-  enginePromise = (async () => {
-    postMessage({ type: "status", message: "OCR 모델 로딩 중..." });
+const OCR_LANG_PROFILES = {
+  ko: {
+    label: "한국어+영어",
+    recModel: "./models/korean_v5_rec.onnx",
+    dictPath: "./models/korean_v5_dict.txt",
+  },
+  en: {
+    label: "영어 전용",
+    recModel: "./models/en_v5_rec.onnx",
+    dictPath: "./models/en_v5_dict.txt",
+  },
+  ja: {
+    label: "일본어+영어",
+    recModel: "./models/ja_v3_rec.onnx",
+    dictPath: "./models/ja_v3_dict.txt",
+  },
+  zh: {
+    label: "중국어+영어",
+    recModel: "./models/zh_v5_rec.onnx",
+    dictPath: "./models/zh_v5_dict.txt",
+  },
+};
 
+let detSessionPromise = null;
+const recEngineCache = new Map();
+let sessionInitQueue = Promise.resolve();
+
+function serializeSessionInit(fn) {
+  const next = sessionInitQueue.then(fn, fn);
+  sessionInitQueue = next.catch(() => {});
+  return next;
+}
+
+async function ensureDetSession() {
+  if (detSessionPromise) return detSessionPromise;
+  detSessionPromise = serializeSessionInit(async () => {
+    postMessage({ type: "status", message: "공통 텍스트 검출 모델 로딩 중..." });
     ort.env.wasm.wasmPaths = new URL("./vendor/ort/", self.location.href).href;
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.simd = true;
 
-    const sessionOpts = {
+    return ort.InferenceSession.create("./models/v5_mobile_det.onnx", {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
-    };
+    });
+  }).catch((err) => {
+    detSessionPromise = null;
+    throw err;
+  });
+  return detSessionPromise;
+}
 
-    const dictText = await fetch("./models/korean_v5_dict.txt").then((r) => {
-      if (!r.ok) throw new Error("한국어 사전 파일을 불러오지 못했습니다.");
+async function ensureOcrEngine(ocrLang = "ko") {
+  const lang = OCR_LANG_PROFILES[ocrLang] ? ocrLang : "ko";
+  const profile = OCR_LANG_PROFILES[lang];
+  const detSession = await ensureDetSession();
+
+  if (recEngineCache.has(lang)) {
+    const rec = await recEngineCache.get(lang);
+    return { detSession, ...rec };
+  }
+
+  const recPromise = serializeSessionInit(async () => {
+    postMessage({ type: "status", message: `${profile.label} 인식 모델 로딩 중...` });
+    const dictText = await fetch(profile.dictPath).then((r) => {
+      if (!r.ok) throw new Error(`${profile.label} 사전 파일을 불러오지 못했습니다.`);
       return r.text();
     });
 
-    // Initialize ONNX sessions sequentially so ORT WASM runtime boots cleanly once
-    const detSession = await ort.InferenceSession.create("./models/v5_mobile_det.onnx", sessionOpts);
-    const recSession = await ort.InferenceSession.create("./models/korean_v5_rec.onnx", sessionOpts);
+    const recSession = await ort.InferenceSession.create(profile.recModel, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
 
     const rawLines = dictText.replace(/\r\n/g, "\n").split("\n");
     if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
       rawLines.pop();
     }
     const charList = ["blank", ...rawLines, " "];
-
-    return { detSession, recSession, charList };
-  })().catch((err) => {
-    enginePromise = null;
+    return { recSession, charList, lang, label: profile.label };
+  }).catch((err) => {
+    recEngineCache.delete(lang);
     throw err;
   });
-  return enginePromise;
+
+  recEngineCache.set(lang, recPromise);
+  const rec = await recPromise;
+  return { detSession, ...rec };
 }
 
 function runPreprocessPipeline(rgbaBuffer, width, height, { corners, rotateDeg, mode, autoDeskew }) {
@@ -229,7 +281,7 @@ async function recognizeCrops(engine, crops) {
     doneCount += slice.length;
     postMessage({
       type: "status",
-      message: `한국어 텍스트 인식 중 (${doneCount}/${indexed.length})...`,
+      message: `${engine.label || ""} 텍스트 인식 중 (${doneCount}/${indexed.length})...`,
     });
   }
 
@@ -382,6 +434,7 @@ async function runFullOcr(engine, rgba, origW, origH) {
       elapsed_ms: Math.round(performance.now() - t0),
       image_width: origW,
       image_height: origH,
+      ocr_lang: engine.lang || "ko",
     },
   };
 }
@@ -390,7 +443,7 @@ self.onmessage = async (evt) => {
   const { id, action, payload } = evt.data;
   try {
     if (action === "init") {
-      await ensureOcrEngine();
+      await ensureOcrEngine((payload && payload.ocrLang) || "ko");
       postMessage({ id, ok: true, result: { ready: true } });
       return;
     }
@@ -414,6 +467,27 @@ self.onmessage = async (evt) => {
     }
 
     if (action === "preview" || action === "ocr") {
+      if (action === "ocr" && payload.skipPreprocess) {
+        const rawData = new Uint8ClampedArray(payload.buffer);
+        const engine = await ensureOcrEngine(payload.ocrLang || "ko");
+        const ocrRes = await runFullOcr(engine, rawData, payload.width, payload.height);
+        const sharp = ImgOps.computeSharpnessScore(rawData, payload.width, payload.height);
+        ocrRes.stats.sharpness_before = sharp;
+        ocrRes.stats.sharpness_after = sharp;
+        ocrRes.stats.deskew_angle = 0;
+
+        postMessage({
+          id,
+          ok: true,
+          result: {
+            ...ocrRes,
+            width: payload.width,
+            height: payload.height,
+          },
+        });
+        return;
+      }
+
       const prep = runPreprocessPipeline(payload.buffer, payload.width, payload.height, payload);
       if (action === "preview") {
         const outBuf = prep.data.buffer.slice(0);
@@ -435,7 +509,7 @@ self.onmessage = async (evt) => {
         return;
       }
 
-      const engine = await ensureOcrEngine();
+      const engine = await ensureOcrEngine(payload.ocrLang || "ko");
       const ocrRes = await runFullOcr(engine, prep.data, prep.width, prep.height);
       ocrRes.stats.sharpness_before = prep.sharpnessBefore;
       ocrRes.stats.sharpness_after = prep.sharpnessAfter;

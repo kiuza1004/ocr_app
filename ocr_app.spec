@@ -20,7 +20,8 @@ datas = [
 hiddenimports = (
     collect_submodules("uvicorn")
     + collect_submodules("rapidocr_onnxruntime")
-    + ["multipart", "python_multipart", "cv2", "onnxruntime", "PIL"]
+    + collect_submodules("pymupdf")
+    + ["multipart", "python_multipart", "cv2", "onnxruntime", "PIL", "fitz", "pymupdf", "sqlite3"]
 )
 
 a = Analysis(

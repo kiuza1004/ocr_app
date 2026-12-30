@@ -1,4 +1,4 @@
-"""Korean + English high-accuracy local OCR engine powered by RapidOCR (PP-OCRv5 ONNX)."""
+"""Multilingual local OCR engine powered by RapidOCR (PP-OCRv5 / PP-OCRv3 ONNX)."""
 
 from __future__ import annotations
 
@@ -12,15 +12,43 @@ from rapidocr_onnxruntime import RapidOCR
 from app.core.paths import get_models_dir
 from app.core.preprocess import OCR_BORDER_PADDING, add_ocr_padding
 
+OCR_MODEL_PROFILES: Dict[str, Dict[str, str]] = {
+    "ko": {
+        "label": "한국어 + 영어",
+        "rec_model": "korean_v5_rec.onnx",
+        "rec_dict": "korean_v5_dict.txt",
+    },
+    "en": {
+        "label": "영어 전용",
+        "rec_model": "en_v5_rec.onnx",
+        "rec_dict": "en_v5_dict.txt",
+    },
+    "ja": {
+        "label": "일본어 + 영어",
+        "rec_model": "ja_v3_rec.onnx",
+        "rec_dict": "ja_v3_dict.txt",
+    },
+    "zh": {
+        "label": "중국어 + 영어",
+        "rec_model": "zh_v5_rec.onnx",
+        "rec_dict": "zh_v5_dict.txt",
+    },
+}
+
 
 class OCREngine:
-    """Thread-safe wrapper around RapidOCR configured with PP-OCRv5 Korean models."""
+    """Thread-safe wrapper around RapidOCR configured for the selected OCR language."""
 
-    def __init__(self) -> None:
+    def __init__(self, ocr_lang: str = "ko") -> None:
+        if ocr_lang not in OCR_MODEL_PROFILES:
+            raise ValueError(f"지원하지 않는 OCR 인식 언어입니다: {ocr_lang}")
+
+        self.ocr_lang = ocr_lang
+        profile = OCR_MODEL_PROFILES[ocr_lang]
         models_dir = get_models_dir()
         det_path = models_dir / "v5_mobile_det.onnx"
-        rec_path = models_dir / "korean_v5_rec.onnx"
-        dict_path = models_dir / "korean_v5_dict.txt"
+        rec_path = models_dir / profile["rec_model"]
+        dict_path = models_dir / profile["rec_dict"]
 
         missing = [str(p) for p in (det_path, rec_path, dict_path) if not p.exists()]
         if missing:
@@ -112,6 +140,7 @@ class OCREngine:
             "lines": lines,
             "blocks": public_blocks,
             "stats": {
+                "ocr_lang": self.ocr_lang,
                 "block_count": len(public_blocks),
                 "line_count": len(lines),
                 "avg_confidence": avg_conf,
@@ -171,15 +200,17 @@ class OCREngine:
         return ordered_blocks, "\n".join(lines), lines
 
 
-_engine_instance: Optional[OCREngine] = None
+_engine_instances: Dict[str, OCREngine] = {}
 _engine_init_lock = threading.Lock()
 
 
-def get_ocr_engine() -> OCREngine:
-    """Return a lazily initialized singleton OCREngine instance."""
-    global _engine_instance
-    if _engine_instance is None:
+def get_ocr_engine(ocr_lang: str = "ko") -> OCREngine:
+    """Return a lazily initialized singleton OCREngine instance for `ocr_lang`."""
+    if ocr_lang not in OCR_MODEL_PROFILES:
+        raise ValueError(f"지원하지 않는 OCR 인식 언어입니다: {ocr_lang}")
+
+    if ocr_lang not in _engine_instances:
         with _engine_init_lock:
-            if _engine_instance is None:
-                _engine_instance = OCREngine()
-    return _engine_instance
+            if ocr_lang not in _engine_instances:
+                _engine_instances[ocr_lang] = OCREngine(ocr_lang=ocr_lang)
+    return _engine_instances[ocr_lang]

@@ -23,7 +23,8 @@ def test_web_ui_and_health_endpoints() -> None:
         assert health_res.status_code == 200
         data = health_res.json()
         assert data["status"] == "ok"
-        assert data["version"] == "1.2.1"
+        assert data["version"] == "2.0.0"
+        assert set(["ko", "en", "ja", "zh"]).issubset(set(data["supported_ocr_langs"]))
         assert data["models_ready"] is True
 
 
